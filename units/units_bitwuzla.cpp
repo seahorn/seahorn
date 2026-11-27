@@ -2560,6 +2560,72 @@ TEST_CASE("bitwuzla.model of structs") {
   CHECK(isOpX<NONDET>(m->eval(strct::mk(x, x), false)));
 }
 
+TEST_CASE("bitwuzla.struct terms are refused") {
+  // -- no solver encodes structs. SeaHorn's struct memory models
+  // -- (--horn-bv2-widemem, -extra-widemem, -fatmem, -tracking-mem) keep
+  // -- struct registers as MK_STRUCT values, and extracting a field of one
+  // -- simplifies away, so on SeaHorn's test suites no struct term reaches a
+  // -- solver (plan 2.1). Some inputs do send one: vector element operations
+  // -- on pointers give extract-value of a bit-vector (review of 2.1; Z3
+  // -- crashes there). Such a term must be refused, naming it, and the check
+  // -- must answer unknown, never sat or unsat.
+  Env env;
+  Expr x = env.bvc("x", 8), w = env.bvc("w", 16);
+  Expr sty = sort::structTy(env.bvsort(8), env.bvsort(8));
+  Expr st = bind::mkConst(mkTerm<std::string>("st", env.efac), sty);
+  Expr pair = strct::mk(x, x), pair2 = strct::mk(x, env.num(1, 8));
+  // -- the non-simplifying constructors keep the struct operators. The
+  // -- encoder meets the last argument first and refuses a struct operator
+  // -- before its arguments, so each case puts its term there; the named
+  // -- term must be one of those listed.
+  Expr ev = strct::mkExtractVal(st, 0),
+       iv = strct::mkInsertVal(pair, 0, env.num(2, 8));
+  Expr evBv = strct::mkExtractVal(w, 0);
+  struct Case {
+    std::string name;
+    Expr formula;
+    ExprVector named;
+  };
+  std::vector<Case> cases = {
+      {"extract-value of a struct constant", mk<EQ>(x, ev), {ev}},
+      {"extract-value of a bit-vector (vector ops on pointers)",
+       mk<EQ>(x, evBv),
+       {evBv}},
+      {"equality of struct values", mk<EQ>(pair, pair2), {pair, pair2}},
+      {"a struct constant", mk<EQ>(st, st), {st}},
+      {"insert-value", mk<EQ>(pair, iv), {iv}},
+      {"a struct in an ite", mk<EQ>(x, mk<ITE>(mk<EQ>(x, x), x, ev)), {ev}},
+  };
+  for (auto &c : cases) {
+    INFO(c.name);
+    // -- the encoder names the struct term
+    bool refused = false;
+    try {
+      env.m.encode_term(c.formula);
+    } catch (UnsupportedExpr &ex) {
+      refused = true;
+      INFO("named: " << *ex.expr());
+      CHECK(std::find(c.named.begin(), c.named.end(), ex.expr()) !=
+            c.named.end());
+    }
+    CHECK(refused);
+    // -- the solver answers unknown, also when the rest is unsat, and
+    // -- answers again after a reset
+    bitwuzla_solver_impl bzla;
+    Solver &s = bzla;
+    CHECK(s.add(mk<EQ>(x, env.num(1, 8))));
+    CHECK_FALSE(s.add(c.formula));
+    CHECK(s.check() == SolverResult::UNKNOWN);
+    CHECK(s.add(mk<EQ>(x, env.num(2, 8))));
+    CHECK(s.check() == SolverResult::UNKNOWN);
+    s.reset();
+    CHECK(s.add(mk<EQ>(x, env.num(1, 8))));
+    CHECK(s.check() == SolverResult::SAT);
+    CHECK(s.add(mk<EQ>(x, env.num(2, 8))));
+    CHECK(s.check() == SolverResult::UNSAT);
+  }
+}
+
 TEST_CASE("bitwuzla.encoding check with arrays") {
   Env env;
   using namespace op::array;

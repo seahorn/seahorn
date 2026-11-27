@@ -79,6 +79,10 @@ public:
   /// checks satisfiability of the path condition
   virtual SolverResult solve();
 
+  /// limits each check of the solver to \p ms milliseconds (0: none);
+  /// false if the solver cannot (see Solver::set_timeout)
+  bool setTimeout(unsigned ms) { return m_new_smt_solver->set_timeout(ms); }
+
   /// get model if side condition evaluated to sat.
   virtual Solver::model_ref getModel() {
     assert((bool)result());

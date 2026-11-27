@@ -14,6 +14,7 @@
 #include "seahorn/Expr/Smt/BitwuzlaSolverImpl.hh"
 #include "seahorn/Expr/Smt/EZ3.hh"
 #include "seahorn/Expr/Smt/MarshalBitwuzla.hh"
+#include "seahorn/Expr/Smt/Z3SolverImpl.hh"
 #include "seahorn/PathBmcMuc.hh"
 
 #include "bitwuzla/cpp/parser.h"
@@ -26,14 +27,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <poll.h>
 #include <random>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -963,6 +967,9 @@ SolverResult boundedCall(const std::function<SolverResult()> &f, unsigned ms,
   int fds[2];
   if (pipe(fds) != 0)
     return f();
+  // -- the child must not print the parent's pending output again
+  std::cout.flush();
+  fflush(nullptr);
   pid_t pid = fork();
   if (pid == 0) {
     close(fds[0]);
@@ -1000,6 +1007,9 @@ std::string boundedString(const std::function<std::string()> &f, unsigned ms) {
   int fds[2];
   if (pipe(fds) != 0)
     return f();
+  // -- the child must not print the parent's pending output again
+  std::cout.flush();
+  fflush(nullptr);
   pid_t pid = fork();
   if (pid == 0) {
     close(fds[0]);
@@ -1056,7 +1066,8 @@ TEST_CASE("bitwuzla.random formulas agree with z3") {
   // -- check that runs out is unknown.
   const unsigned solve_ms = envOr("BITWUZLA_FUZZ_SOLVE_MS", 5000);
   const unsigned wall_ms = 4 * solve_ms;
-  bitwuzla_solver_impl adapter(solve_ms);
+  bitwuzla_solver_impl adapter;
+  adapter.set_timeout(solve_ms);
   Solver &s = adapter;
   ZParams<EZ3> zparams(z3);
   zparams.set("timeout", solve_ms);
@@ -1395,7 +1406,8 @@ TEST_CASE("bitwuzla.function equalities against an expansion") {
   const unsigned n = envOr("BITWUZLA_FUZZ_N", 300) / 2;
   const unsigned solve_ms = envOr("BITWUZLA_FUZZ_SOLVE_MS", 5000);
   const unsigned wall_ms = 4 * solve_ms;
-  bitwuzla_solver_impl adapter(solve_ms);
+  bitwuzla_solver_impl adapter;
+  adapter.set_timeout(solve_ms);
   Solver &s = adapter;
   ZParams<EZ3> zparams(z3);
   zparams.set("timeout", solve_ms);
@@ -3951,6 +3963,344 @@ TEST_CASE("bitwuzla.unsat cores for Path BMC's MUC") {
   CHECK(bitwuzlaReads(text) == "sat");
 }
 
+namespace {
+/// x * y = n with x, y > 1 the low and high halves of the 64-bit \p z, for
+/// the 64-bit numeral \p n. With n the product of two random 32-bit primes,
+/// neither Bitwuzla nor Z3 factors it quickly (plan 2.2: standalone
+/// bitwuzla -T 1000 answers unknown after 1 s; inside a forall it was still
+/// running after 60 s)
+Expr factors(Env &env, Expr z, Expr n) {
+  Expr lo = bv::extract(31, 0, z), hi = bv::extract(63, 32, z);
+  return mk<AND>(mk<BUGT>(lo, env.num(1, 32)), mk<BUGT>(hi, env.num(1, 32)),
+                 mk<EQ>(mk<BMUL>(bv::zext(lo, 64), bv::zext(hi, 64)), n));
+}
+
+/// \p f in this process, under a guard that fails instead of hanging: a
+/// child runs it first and is killed after 20 s (\p hung). \p ms is the
+/// wall-clock time of the call in this process.
+SolverResult timed(const std::function<SolverResult()> &f, long &ms,
+                   bool &hung) {
+  ms = -1;
+  return boundedCall(
+      [&] {
+        auto t0 = std::chrono::steady_clock::now();
+        SolverResult r = f();
+        ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - t0)
+                 .count();
+        return r;
+      },
+      20000, hung);
+}
+} // namespace
+
+TEST_CASE("bitwuzla.set_timeout on ground checks") {
+  // -- plan 2.2, criteria T1 and T2, for the Bitwuzla and the Z3 adapter
+  Env env;
+  Expr z = env.bvc("z", 64);
+  Expr n = bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac);
+  Expr hard = factors(env, z, n);
+  // -- 16-bit primes: about 0.25 s for Bitwuzla, so 1 ms runs out
+  Expr z2 = env.bvc("z2", 32);
+  Expr lo = bv::extract(15, 0, z2), hi = bv::extract(31, 16, z2);
+  Expr medium = mk<AND>(
+      mk<BUGT>(lo, env.num(1, 16)), mk<BUGT>(hi, env.num(1, 16)),
+      mk<EQ>(mk<BMUL>(bv::zext(lo, 32), bv::zext(hi, 32)),
+             bv::bvnum(expr::mpz_class(48541ul * 38713ul), 32, env.efac)));
+  Expr x = env.bvc("x", 8);
+  Expr easy = mk<EQ>(mk<BADD>(x, env.num(1, 8)), env.num(0, 8));
+  Expr p = env.boolc("p");
+
+  // -- the default answers false
+  struct Plain : public Solver {
+    solver::SolverKind get_kind() const override {
+      return solver::SolverKind::Z3;
+    }
+    bool add(Expr) override { return true; }
+    SolverResult check() override { return SolverResult::UNKNOWN; }
+    SolverResult check_with_assumptions(const expr_const_it_range &) override {
+      return SolverResult::UNKNOWN;
+    }
+    void unsat_core(ExprVector &) override {}
+    void push() override {}
+    void pop() override {}
+    model_ref get_model() override { return nullptr; }
+    void reset() override {}
+    void to_smt_lib(llvm::raw_ostream &) override {}
+  } plain;
+  CHECK_FALSE(plain.set_timeout(1000));
+
+  // -- each adapter: the hard formula runs out; the solver answers again; the
+  // -- limit stays after reset(); 0 removes it
+  bitwuzla_solver_impl bzla;
+  solver::z3_solver_impl z3s(env.efac);
+  for (Solver *s : std::vector<Solver *>{&bzla, &z3s}) {
+    INFO((s == &bzla ? "Bitwuzla" : "Z3"));
+    CHECK(s->set_timeout(1000));
+    long ms;
+    bool hung;
+    s->push();
+    CHECK(s->add(hard));
+    CHECK(timed([&] { return s->check(); }, ms, hung) == SolverResult::UNKNOWN);
+    CHECK_FALSE(hung);
+    INFO("ms = " << ms);
+    CHECK(ms >= 900);
+    CHECK(ms < 5000);
+    s->pop();
+    CHECK(s->add(easy));
+    REQUIRE(s->check() == SolverResult::SAT);
+    CHECK(s->get_model()->eval(x, true) == env.num(255, 8));
+    // -- after reset()
+    s->reset();
+    CHECK(s->add(hard));
+    CHECK(timed([&] { return s->check(); }, ms, hung) == SolverResult::UNKNOWN);
+    CHECK_FALSE(hung);
+    INFO("ms = " << ms);
+    CHECK(ms >= 900);
+    CHECK(ms < 5000);
+    // -- 1 ms runs out on the medium formula; 0 removes the limit
+    s->reset();
+    CHECK(s->set_timeout(1));
+    CHECK(s->add(medium));
+    CHECK(s->check() == SolverResult::UNKNOWN);
+    CHECK(s->set_timeout(0));
+    REQUIRE(s->check() == SolverResult::SAT);
+    Expr v = s->get_model()->eval(z2, true);
+    bool factored = v == bv::bvnum(expr::mpz_class(48541ul + 38713ul * 65536ul),
+                                   32, env.efac) ||
+                    v == bv::bvnum(expr::mpz_class(38713ul + 48541ul * 65536ul),
+                                   32, env.efac);
+    INFO("z2 = " << *v);
+    CHECK(factored);
+    s->reset();
+  }
+
+  // -- Bitwuzla: the instance that the first assumption check builds has the
+  // -- deadline too
+  bitwuzla_solver_impl b2;
+  CHECK(b2.set_timeout(1000));
+  ExprVector justP{p};
+  CHECK(b2.check_with_assumptions(lits(justP)) == SolverResult::SAT);
+  CHECK(b2.add(hard));
+  long ms;
+  bool hung;
+  CHECK(timed([&] { return b2.check(); }, ms, hung) == SolverResult::UNKNOWN);
+  CHECK_FALSE(hung);
+  INFO("ms = " << ms);
+  CHECK(ms >= 900);
+  CHECK(ms < 5000);
+  // -- and the constructor's limit is the same limit
+  bitwuzla_solver_impl b3(1000);
+  CHECK(b3.add(hard));
+  CHECK(timed([&] { return b3.check(); }, ms, hung) == SolverResult::UNKNOWN);
+  CHECK_FALSE(hung);
+  INFO("ms = " << ms);
+  CHECK(ms >= 900);
+  CHECK(ms < 5000);
+}
+
+TEST_CASE("bitwuzla.set_timeout on quantified checks") {
+  // -- plan 2.2, criterion T3: Bitwuzla 0.9.1's quantifier procedure does not
+  // -- stop at a deadline, so a quantified check runs in a child process first
+  Env env;
+  EZ3 z3(env.efac);
+  Expr n = bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac);
+  // -- no factors exist (false), but finding them is the hard part
+  Expr hardQ =
+      mk<FORALL>(env.bdecl("z", 64), mk<NEG>(factors(env, env.bvar(0, 64), n)));
+  Expr validQ =
+      mk<FORALL>(env.bdecl("w", 8), mk<BULE>(env.bvar(0, 8), env.num(255, 8)));
+  Expr y = env.bvc("y", 8);
+  long ms;
+  bool hung;
+
+  bitwuzla_solver_impl bzla;
+  Solver &s = bzla;
+  CHECK(s.set_timeout(1000));
+  // -- asserted: runs out
+  s.push();
+  CHECK(s.add(hardQ));
+  CHECK(timed([&] { return s.check(); }, ms, hung) == SolverResult::UNKNOWN);
+  CHECK_FALSE(hung);
+  INFO("ms = " << ms);
+  CHECK(ms >= 900);
+  CHECK(ms < 2000); // -- killed at the deadline, not by its own alarm (3 s)
+  s.pop();
+  // -- a longer limit: the child is not stopped before the deadline (its
+  // -- own alarm leaves a margin)
+  CHECK(s.set_timeout(2500));
+  s.push();
+  CHECK(s.add(hardQ));
+  CHECK(timed([&] { return s.check(); }, ms, hung) == SolverResult::UNKNOWN);
+  CHECK_FALSE(hung);
+  INFO("ms = " << ms);
+  CHECK(ms >= 2400);
+  CHECK(ms < 7000);
+  s.pop();
+  CHECK(s.set_timeout(1000));
+  // -- assumed: runs out
+  ExprVector asHard{hardQ};
+  CHECK(timed([&] { return s.check_with_assumptions(lits(asHard)); }, ms,
+              hung) == SolverResult::UNKNOWN);
+  CHECK_FALSE(hung);
+  INFO("ms = " << ms);
+  CHECK(ms >= 900);
+  CHECK(ms < 2000); // -- killed at the deadline, not by its own alarm (3 s)
+  // -- a quantifier and a hard ground part: the child's own deadline stops
+  // -- it with unknown, and the check is not run again here, so it takes
+  // -- the limit, not twice it (review of plan 2.2)
+  s.push();
+  CHECK(s.add(validQ));
+  CHECK(s.add(factors(env, env.bvc("zz", 64), n)));
+  CHECK(timed([&] { return s.check(); }, ms, hung) == SolverResult::UNKNOWN);
+  CHECK_FALSE(hung);
+  INFO("ms = " << ms);
+  CHECK(ms >= 900);
+  CHECK(ms < 1600);
+  s.pop();
+  // -- easy quantified checks answer as Z3 does, with a core
+  CHECK(s.add(mk<EQ>(y, env.num(1, 8))));
+  ExprVector sat{validQ}, unsat{validQ, mk<EQ>(y, env.num(2, 8))};
+  CHECK(s.check_with_assumptions(lits(sat)) == SolverResult::SAT);
+  CHECK(z3Check(z3, ExprVector{mk<EQ>(y, env.num(1, 8)), validQ}) ==
+        SolverResult::SAT);
+  REQUIRE(s.check_with_assumptions(lits(unsat)) == SolverResult::UNSAT);
+  ExprVector core;
+  s.unsat_core(core);
+  CHECK_FALSE(core.empty());
+  for (Expr c : core)
+    CHECK(std::find(unsat.begin(), unsat.end(), c) != unsat.end());
+  ExprVector withCore{mk<EQ>(y, env.num(1, 8))};
+  withCore.insert(withCore.end(), core.begin(), core.end());
+  CHECK(z3Check(z3, withCore) == SolverResult::UNSAT);
+  // -- asserted and easy: sat, and then unsat
+  s.push();
+  CHECK(s.add(validQ));
+  CHECK(s.check() == SolverResult::SAT);
+  CHECK(s.add(mk<EQ>(y, env.num(3, 8))));
+  CHECK(s.check() == SolverResult::UNSAT);
+  s.pop();
+  // -- without a limit, the same easy checks answer the same
+  CHECK(s.set_timeout(0));
+  CHECK(s.check_with_assumptions(lits(unsat)) == SolverResult::UNSAT);
+  CHECK(s.check() == SolverResult::SAT);
+}
+
+TEST_CASE("bitwuzla.set_timeout: the child ends when SeaHorn is killed") {
+  // -- review of plan 2.2: a process that checks with a limit is killed
+  // -- while its child checks a quantified formula (as sea --cpu kills
+  // -- seahorn); the child must end by itself soon after the deadline (its
+  // -- alarm: limit/1000 + 2 s), not run on. The test process plays SeaHorn,
+  // -- in a process group of its own, which the child joins.
+  Env env;
+  Expr n = bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac);
+  Expr hardQ =
+      mk<FORALL>(env.bdecl("z", 64), mk<NEG>(factors(env, env.bvar(0, 64), n)));
+  std::cout.flush();
+  fflush(nullptr);
+  pid_t p = fork();
+  REQUIRE(p >= 0);
+  if (p == 0) {
+    setpgid(0, 0);
+    bitwuzla_solver_impl b;
+    b.set_timeout(1000);
+    b.add(hardQ);
+    b.check();
+    _exit(0);
+  }
+  setpgid(p, p); // -- (either side may get there first)
+  usleep(500 * 1000);
+  // -- the check has started its child, in the group
+  kill(p, SIGKILL);
+  waitpid(p, nullptr, 0);
+  bool childThere = kill(-p, 0) == 0;
+  CHECK(childThere);
+  auto t0 = std::chrono::steady_clock::now();
+  long waited = 0;
+  while (kill(-p, 0) == 0 && waited < 8000) {
+    usleep(50 * 1000);
+    waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - t0)
+                 .count();
+  }
+  bool gone = kill(-p, 0) != 0;
+  if (!gone)
+    kill(-p, SIGKILL); // -- (clean up after a failure)
+  INFO("waited " << waited << " ms");
+  CHECK(gone);
+}
+
+TEST_CASE("bitwuzla.set_timeout without a child process") {
+  // -- plan 2.2, T6: when pipe() or fork() fails, the quantified check runs
+  // -- here with the terminator only, and says so; its answer is still right.
+  // -- The failures come from this process's own limits, lowered for one
+  // -- check and restored.
+  Env env;
+  Expr y = env.bvc("y", 8);
+  Expr validQ =
+      mk<FORALL>(env.bdecl("w", 8), mk<BULE>(env.bvar(0, 8), env.num(255, 8)));
+  bitwuzla_solver_impl bzla;
+  Solver &s = bzla;
+  CHECK(s.set_timeout(1000));
+  CHECK(s.add(validQ));
+  CHECK(s.add(mk<EQ>(y, env.num(1, 8))));
+
+  // -- no new process: at most one for this user. Linux does not enforce
+  // -- this for root (as in CI's container), so first see whether it holds.
+  struct rlimit old;
+  REQUIRE(getrlimit(RLIMIT_NPROC, &old) == 0);
+  struct rlimit one = old;
+  one.rlim_cur = 1;
+  REQUIRE(setrlimit(RLIMIT_NPROC, &one) == 0);
+  // -- macOS lowers the hard limit to kern.maxprocperuid on the way, and then
+  // -- refuses the old one: restore the soft limit under the hard one now
+  REQUIRE(getrlimit(RLIMIT_NPROC, &one) == 0);
+  old.rlim_max = one.rlim_max;
+  old.rlim_cur = std::min(old.rlim_cur, one.rlim_max);
+  pid_t probe = fork();
+  if (probe == 0)
+    _exit(0);
+  if (probe > 0)
+    waitpid(probe, nullptr, 0);
+  REQUIRE(setrlimit(RLIMIT_NPROC, &old) == 0);
+  if (probe > 0) {
+    MESSAGE("the process limit is not enforced here; fork failure not tested");
+  } else {
+    SolverResult r = SolverResult::ERROR;
+    std::string err = stderrOf([&] {
+      setrlimit(RLIMIT_NPROC, &one);
+      r = s.check();
+      setrlimit(RLIMIT_NPROC, &old);
+    });
+    CHECK(r == SolverResult::SAT);
+    CHECK(err.find("no process for the time limit") != std::string::npos);
+  }
+
+  // -- no pipe: no file descriptor left
+  struct rlimit oldf;
+  REQUIRE(getrlimit(RLIMIT_NOFILE, &oldf) == 0);
+  int lowest = open("/dev/null", O_RDONLY); // -- the lowest free descriptor
+  REQUIRE(lowest >= 0);
+  close(lowest);
+  struct rlimit few = oldf;
+  few.rlim_cur = static_cast<rlim_t>(lowest);
+  SolverResult r = SolverResult::ERROR;
+  std::string err = stderrOf([&] {
+    setrlimit(RLIMIT_NOFILE, &few);
+    r = s.check();
+    setrlimit(RLIMIT_NOFILE, &oldf);
+  });
+  CHECK(r == SolverResult::SAT);
+  CHECK(err.find("no pipe for the time limit") != std::string::npos);
+  struct rlimit now;
+  REQUIRE(getrlimit(RLIMIT_NOFILE, &now) == 0);
+  REQUIRE(now.rlim_cur == oldf.rlim_cur);
+  // -- and afterwards the child process is used again (no warning)
+  std::string err2 = stderrOf([&] { r = s.check(); });
+  CHECK(r == SolverResult::SAT);
+  CHECK(err2.find("for the time limit") == std::string::npos);
+}
+
 TEST_CASE("bitwuzla.to_smt_lib") {
   Env env;
   OpenEZ3 z3(env.efac);
@@ -4423,8 +4773,14 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
   RandomFormulas gen(env, seed + 1000003);
   std::mt19937 rng(seed);
   auto pick = [&](unsigned n) { return uniformBelow(rng, n); };
-  bitwuzla_solver_impl adapter(solve_ms);
+  bitwuzla_solver_impl adapter;
+  adapter.set_timeout(solve_ms);
   Solver &s = adapter;
+  // -- plan 2.2: a quarter of the checks run under a short limit (1-50 ms),
+  // -- drawn from a generator of their own, so the scripts stay the same
+  std::mt19937 lrng(seed + 7);
+  const unsigned shortLimits[] = {1, 2, 5, 10, 50};
+  unsigned short_checks = 0, short_unknown = 0;
   auto anyOf = [](const ExprVector &es, bool (*pred)(Expr)) {
     return std::any_of(es.begin(), es.end(), pred);
   };
@@ -4593,6 +4949,10 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
         }
         ExprVector both = concat(all, as);
         const bool quantified = anyOf(both, needsQuantifier);
+        const bool shortLimit = uniformBelow(lrng, 4) == 0;
+        s.set_timeout(shortLimit ? shortLimits[uniformBelow(lrng, 5)]
+                                 : solve_ms);
+        short_checks += shortLimit;
         auto run = [&] {
           return as.empty() ? s.check() : s.check_with_assumptions(lits(as));
         };
@@ -4616,6 +4976,18 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
           ++assumed;
         if (timedOut)
           ++bw_timeouts;
+        bool constArrayEq = anyOf(both, hasArrayEquality) &&
+                            std::any_of(both.begin(), both.end(), [](Expr e) {
+                              return anySubterm(e, [](Expr x) {
+                                return isOpX<CONST_ARRAY>(x);
+                              });
+                            });
+        if (shortLimit && r == SolverResult::UNKNOWN) {
+          // -- ran out; an answer under a short limit is checked as usual
+          ++short_unknown;
+          constArraySeen = constArraySeen || constArrayEq;
+          continue;
+        }
         SolverResult zr = z3Check(z3, both, solve_ms);
         if (zr == SolverResult::UNKNOWN) {
           ++z3_unknown;
@@ -4625,12 +4997,6 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
           }
           continue;
         }
-        bool constArrayEq = anyOf(both, hasArrayEquality) &&
-                            std::any_of(both.begin(), both.end(), [](Expr e) {
-                              return anySubterm(e, [](Expr x) {
-                                return isOpX<CONST_ARRAY>(x);
-                              });
-                            });
         const bool seenBefore = constArraySeen;
         constArraySeen = constArraySeen || constArrayEq;
         if (r == SolverResult::UNKNOWN) {
@@ -4841,11 +5207,18 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
                   << " checks with a bad assumption, " << lost_pops
                   << " pops with no scope, " << forced_checks << " checks and "
                   << forced_prints << " prints that had to fail, "
-                  << forced_wrong << " did not");
+                  << forced_wrong
+                  << " did not; short limits (1-50 ms): " << short_checks
+                  << " checks, " << short_unknown << " ran out");
   CHECK(not_encoded == 0);
   CHECK(disagreements == 0);
   CHECK(unexplained_unknown == 0);
-  CHECK(bw_unknown <= checks / 10);
+  // -- the limit acts (with enough checks under a short one to tell)
+  if (short_checks >= 40)
+    CHECK(short_unknown > 0);
+  // -- (of the checks under the normal limit, as before plan 2.2: the
+  // -- unknowns under a short limit are counted apart)
+  CHECK(bw_unknown <= (checks - short_checks) / 10);
   CHECK(z3_unknown_plain == 0);
   CHECK(bad_cores == 0);
   CHECK(bad_models == 0);

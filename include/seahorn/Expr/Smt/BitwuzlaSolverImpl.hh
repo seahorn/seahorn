@@ -8,6 +8,7 @@
 #include "seahorn/Expr/Smt/MarshalBitwuzla.hh"
 #include "seahorn/Expr/Smt/Solver.hh"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -52,12 +53,21 @@ namespace solver {
 ///
 /// Bitwuzla reports errors with exceptions. Every method catches them, so
 /// none escapes into SeaHorn, which may be compiled without them.
+///
+/// set_timeout() limits each check; a check that runs out answers UNKNOWN.
+/// Bitwuzla 0.9.1 looks at a deadline between preprocessing rounds, at the
+/// start of bit-vector solving and in the SAT solver, so a quantifier-free
+/// check stops at the next of those (one long preprocessing pass or
+/// bit-blasting step can overrun the limit). Its quantifier procedure never
+/// looks, so a check with a quantifier (asserted or assumed) first runs in
+/// a child process, killed at the deadline; if the child answers sat or
+/// unsat, the same deterministic check runs here, which then has the model
+/// and the core: about twice the time it took.
 class bitwuzla_solver_impl : public Solver {
 public:
   using model_ref = typename Solver::model_ref;
 
-  /// \p time_limit_ms, if not 0, limits each check; a check that runs out
-  /// answers UNKNOWN. (Quantifiers can make Bitwuzla run for a long time.)
+  /// \p time_limit_ms, if not 0, limits each check, as set_timeout() does.
   explicit bitwuzla_solver_impl(uint64_t time_limit_ms = 0);
   ~bitwuzla_solver_impl() override;
 
@@ -88,8 +98,29 @@ public:
 
   /** Write the assertions in SMT-LIB format */
   void to_smt_lib(llvm::raw_ostream &o) override;
+  /// Limits each later check to \p ms milliseconds of wall-clock time (0:
+  /// none), also after reset(); see above. Models and cores stay valid.
+  bool set_timeout(unsigned ms) override;
 
 private:
+  /// Stops a check at its deadline: Bitwuzla asks terminate() while it
+  /// solves (but not in its quantifier procedure)
+  struct Deadline : public bitwuzla::Terminator {
+    bool armed = false;
+    std::chrono::steady_clock::time_point at;
+    bool terminate() override;
+    /// Sets the deadline \p ms milliseconds from now; 0: none
+    void start(unsigned ms);
+    void stop() { armed = false; }
+  };
+  /// A new Bitwuzla instance with m_options and the deadline
+  std::unique_ptr<bitwuzla::Bitwuzla> newInstance();
+  /// Runs the check under \p assumptions in a child process, killed at the
+  /// deadline. True if it answered sat or unsat in time (the caller runs it
+  /// again here), or if no child could be started (then the check runs with
+  /// the terminator only, and a warning); false if it ran out, died, or
+  /// answered unknown
+  bool finishesInTime(const std::vector<bitwuzla::Term> &assumptions);
   friend class bitwuzla_model_impl;
   /// The value of \p e in the model of generation \p generation, or nondet
   expr::Expr eval_in_model(expr::Expr e, uint64_t generation);
@@ -116,6 +147,10 @@ private:
   // -- declared before everything that holds terms, so destroyed last
   bitwuzla::TermManager m_tm;
   marshal_bitwuzla m_marshal;
+  /// set_timeout()'s limit in ms; 0: none
+  unsigned m_timeout_ms = 0;
+  // -- every instance holds a pointer to it, so it is declared before them
+  Deadline m_deadline;
   std::unique_ptr<bitwuzla::Bitwuzla> m_bzla;
 
   /// why an assertion could not be encoded; empty if every one was. A pop()

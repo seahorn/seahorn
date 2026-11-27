@@ -16,10 +16,20 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <limits>
+#include <poll.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include <sys/wait.h>
 #include <unistd.h>
 #include <unordered_set>
 #include <utility>
@@ -163,12 +173,146 @@ bitwuzla_solver_impl::bitwuzla_solver_impl(uint64_t time_limit_ms)
   // -- options must be set before the Bitwuzla instance is created. Not
   // -- PRODUCE_UNSAT_ASSUMPTIONS: see enableCores()
   m_options.set(Option::PRODUCE_MODELS, true);
-  if (time_limit_ms != 0)
-    m_options.set(Option::TIME_LIMIT_PER, time_limit_ms);
-  m_bzla = mkBitwuzla(m_tm, m_options);
+  m_bzla = newInstance();
+  set_timeout(static_cast<unsigned>(
+      std::min<uint64_t>(time_limit_ms, std::numeric_limits<unsigned>::max())));
 }
 
 bitwuzla_solver_impl::~bitwuzla_solver_impl() = default;
+
+std::unique_ptr<bitwuzla::Bitwuzla> bitwuzla_solver_impl::newInstance() {
+  std::unique_ptr<bitwuzla::Bitwuzla> b = mkBitwuzla(m_tm, m_options);
+  b->configure_terminator(&m_deadline);
+  return b;
+}
+
+bool bitwuzla_solver_impl::Deadline::terminate() {
+  return armed && std::chrono::steady_clock::now() >= at;
+}
+
+void bitwuzla_solver_impl::Deadline::start(unsigned ms) {
+  armed = ms != 0;
+  if (armed)
+    at = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+}
+
+bool bitwuzla_solver_impl::set_timeout(unsigned ms) {
+  m_timeout_ms = ms;
+  return true;
+}
+
+// -- Bitwuzla 0.9.1 asks its terminator between preprocessing rounds, at
+// -- the start of bit-vector solving and in the SAT solver. Never in its
+// -- quantifier procedure (src/solver/quant/; a check ran 3 hours past a 5 s
+// -- limit in QuantSolver::substitute, plan 1.7), so a check with a
+// -- quantifier first runs in a child, which can be stopped anywhere:
+// -- Bitwuzla is deterministic, and a forked child has the same state, so if
+// -- it decides in time, so does the same check here. A quantifier-free
+// -- check relies on the terminator, which a single long preprocessing pass
+// -- or bit-blasting step can overrun (review of plan 2.2: 19.6 s past a
+// -- 200 ms limit); the answer is still unknown, never a guess.
+bool bitwuzla_solver_impl::finishesInTime(
+    const std::vector<bitwuzla::Term> &assumptions) {
+  int fds[2];
+  if (::pipe(fds) != 0) {
+    WARN << "Bitwuzla adapter: no pipe for the time limit, so this check "
+            "with a quantifier may run past it";
+    return true;
+  }
+  // -- not inherited by a program a crash handler might start, which would
+  // -- keep the pipe open after the child is gone
+  ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+  ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+  // -- a child gets a copy of every output buffer, and a write there could
+  // -- flush the parent's pending output a second time: empty them first
+  std::cout.flush();
+  std::cerr.flush();
+  llvm::outs().flush();
+  llvm::errs().flush();
+  std::fflush(nullptr);
+  pid_t parent = ::getpid();
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    WARN << "Bitwuzla adapter: no process for the time limit, so this check "
+            "with a quantifier may run past it";
+    return true;
+  }
+  if (pid == 0) {
+    // -- the child: check, say so, and leave without running destructors
+    // -- or flushing SeaHorn's buffers (they are the parent's). Its output
+    // -- (Bitwuzla's warnings) would repeat the parent's own check's.
+    ::close(fds[0]);
+    // -- the parent's signal handlers must not run here (LLVM's crash
+    // -- handler removes the parent's output files), and the child ends by
+    // -- itself soon after the deadline, even if the parent is killed first
+    // -- (sea --cpu sends SIGTERM to seahorn alone)
+    for (int sig : {SIGABRT, SIGALRM, SIGBUS, SIGFPE, SIGHUP, SIGILL, SIGINT,
+                    SIGPIPE, SIGQUIT, SIGSEGV, SIGSYS, SIGTERM, SIGTRAP,
+                    SIGUSR1, SIGUSR2, SIGXCPU, SIGXFSZ})
+      ::signal(sig, SIG_DFL);
+#ifdef __linux__
+    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+    if (::getppid() != parent)
+      ::_exit(0);
+    ::alarm(m_timeout_ms / 1000 + 2);
+    int null = ::open("/dev/null", O_WRONLY);
+    if (null >= 0) {
+      ::dup2(null, STDOUT_FILENO);
+      ::dup2(null, STDERR_FILENO);
+    }
+    bool decided = true;
+    try {
+      m_deadline.start(m_timeout_ms);
+      decided = m_bzla->check_sat(assumptions) != bitwuzla::Result::UNKNOWN;
+    } catch (...) {
+      // -- the parent's own check reports the error
+    }
+    // -- unknown (at its own deadline, or Bitwuzla gave up) is the parent's
+    // -- answer too, as the check is deterministic: say nothing. Only a
+    // -- decided check runs again there, for its model and core.
+    if (decided) {
+      char c = 1;
+      ssize_t w = ::write(fds[1], &c, 1);
+      (void)w;
+    }
+    ::_exit(0);
+  }
+  ::close(fds[1]);
+  bool done = false;
+  auto end = std::chrono::steady_clock::now() +
+             std::chrono::milliseconds(m_timeout_ms);
+  for (;;) {
+    long left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    end - std::chrono::steady_clock::now())
+                    .count();
+    if (left <= 0)
+      break;
+    struct pollfd pfd = {fds[0], POLLIN, 0};
+    int n = ::poll(&pfd, 1,
+                   static_cast<int>(
+                       std::min<long>(left, std::numeric_limits<int>::max())));
+    if (n < 0 && errno == EINTR)
+      continue;
+    // -- a child that ended without writing (unknown, or a crash) did not
+    // -- decide the check
+    char c;
+    done = n > 0 && ::read(fds[0], &c, 1) == 1;
+    break;
+  }
+  if (!done)
+    ::kill(pid, SIGKILL);
+  while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+  }
+  ::close(fds[0]);
+  if (!done)
+    LOG("bitwuzla", WARN << "a check with a quantifier ran out of time ("
+                         << m_timeout_ms
+                         << " ms) or was unknown; answering unknown";);
+  return done;
+}
 
 void bitwuzla_solver_impl::guard(const bitwuzla::Term &t, bool assumed) {
   bool &narrow = assumed ? m_assumed_narrow_array_eq : m_narrow_array_eq;
@@ -223,19 +367,29 @@ bitwuzla_solver_impl::solve(const std::vector<bitwuzla::Term> &assumptions) {
     LOG("bitwuzla", WARN << "answering unknown: " << m_unsupported;);
     return SolverResult::UNKNOWN;
   }
+  // -- with a limit, a check with a quantifier must first finish in a child
+  if (m_timeout_ms != 0 && (m_quantified || m_assumed_quantified) &&
+      !finishesInTime(assumptions))
+    return SolverResult::UNKNOWN;
+  bitwuzla::Result r = bitwuzla::Result::UNKNOWN;
   try {
-    switch (m_bzla->check_sat(assumptions)) {
-    case bitwuzla::Result::SAT:
-      m_sat_generation = m_generation;
-      return SolverResult::SAT;
-    case bitwuzla::Result::UNSAT:
-      m_unsat_generation = m_generation;
-      return SolverResult::UNSAT;
-    case bitwuzla::Result::UNKNOWN:
-      return SolverResult::UNKNOWN;
-    }
+    m_deadline.start(m_timeout_ms);
+    r = m_bzla->check_sat(assumptions);
   } catch (std::exception &ex) {
+    m_deadline.stop();
     ERR << "Bitwuzla check failed: " << ex.what();
+    return SolverResult::ERROR;
+  }
+  m_deadline.stop();
+  switch (r) {
+  case bitwuzla::Result::SAT:
+    m_sat_generation = m_generation;
+    return SolverResult::SAT;
+  case bitwuzla::Result::UNSAT:
+    m_unsat_generation = m_generation;
+    return SolverResult::UNSAT;
+  case bitwuzla::Result::UNKNOWN:
+    return SolverResult::UNKNOWN;
   }
   return SolverResult::ERROR;
 }
@@ -275,7 +429,7 @@ void bitwuzla_solver_impl::enableCores() {
   m_cores = true;
   m_options.set(Option::PRODUCE_UNSAT_ASSUMPTIONS, true);
   try {
-    std::unique_ptr<bitwuzla::Bitwuzla> fresh = mkBitwuzla(m_tm, m_options);
+    std::unique_ptr<bitwuzla::Bitwuzla> fresh = newInstance();
     std::vector<size_t> lv = levels();
     size_t level = 0;
     for (size_t i = 0, n = m_terms.size(); i < n; ++i) {
@@ -417,7 +571,7 @@ void bitwuzla_solver_impl::reset() {
   m_cores = false;
   m_options.set(Option::PRODUCE_UNSAT_ASSUMPTIONS, false);
   m_bzla.reset();
-  m_bzla = mkBitwuzla(m_tm, m_options);
+  m_bzla = newInstance();
   m_unsupported.clear();
   m_lost.clear();
   m_assertions.clear();

@@ -4230,6 +4230,71 @@ TEST_CASE("bitwuzla.set_timeout: the child ends when SeaHorn is killed") {
   CHECK(gone);
 }
 
+TEST_CASE("bitwuzla.set_timeout: a child that dies has not decided") {
+  // -- final verify_all of plan 2.2: a child that ends without saying
+  // -- anything (here killed at its CPU limit, as by a crash) did not decide
+  // -- the check, so the answer is unknown at once. The check must not run
+  // -- again here: Bitwuzla's quantifier procedure ignores the deadline, so
+  // -- it would run without a limit. The test process plays SeaHorn with a
+  // -- 1 s CPU limit, which the child inherits; SeaHorn waits without using
+  // -- the CPU, so only the child reaches the limit. Without this test, only
+  // -- a race between the child's deadline and the parent's could show it.
+  Env env;
+  Expr n = bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac);
+  Expr hardQ =
+      mk<FORALL>(env.bdecl("z", 64), mk<NEG>(factors(env, env.bvar(0, 64), n)));
+  std::cout.flush();
+  fflush(nullptr);
+  auto t0 = std::chrono::steady_clock::now();
+  pid_t p = fork();
+  REQUIRE(p >= 0);
+  if (p == 0) {
+    setpgid(0, 0);
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_CPU, &lim) != 0)
+      _exit(3);
+    lim.rlim_cur = 1;
+    if (setrlimit(RLIMIT_CPU, &lim) != 0)
+      _exit(3);
+    struct rlimit noCore = {0, 0};
+    setrlimit(RLIMIT_CORE, &noCore);
+    signal(SIGXCPU, SIG_DFL);
+    bitwuzla_solver_impl b;
+    b.set_timeout(20000);
+    b.add(hardQ);
+    _exit(b.check() == SolverResult::UNKNOWN ? 0 : 1);
+  }
+  setpgid(p, p); // -- (either side may get there first)
+  int status = 0;
+  bool ended = false;
+  long ms = 0;
+  while (ms < 15000) {
+    pid_t w = waitpid(p, &status, WNOHANG);
+    if (w == p) {
+      ended = true;
+      break;
+    }
+    usleep(50 * 1000);
+    ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - t0)
+             .count();
+  }
+  ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+           std::chrono::steady_clock::now() - t0)
+           .count();
+  kill(-p, SIGKILL); // -- (clean up: the child, and SeaHorn after a failure)
+  if (!ended)
+    waitpid(p, &status, 0);
+  INFO("ms = " << ms << ", status = " << status);
+  CHECK(ended);
+  // -- the check ran again in SeaHorn, which then reached its own limit
+  CHECK_FALSE(WIFSIGNALED(status));
+  REQUIRE(WIFEXITED(status));
+  CHECK(WEXITSTATUS(status) == 0); // -- 0: unknown, 3: no CPU limit set
+  // -- when the child died, not at the 20 s deadline
+  CHECK(ms < 10000);
+}
+
 TEST_CASE("bitwuzla.set_timeout without a child process") {
   // -- plan 2.2, T6: when pipe() or fork() fails, the quantified check runs
   // -- here with the terminator only, and says so; its answer is still right.

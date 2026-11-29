@@ -551,7 +551,14 @@ private:
         res = mknary<BADD>(kids_it, kids_it_end);
         break;
       case Z3_OP_BSUB:
-        res = mknary<BSUB>(kids_it, kids_it_end);
+        // bvsub is binary: fold an n-ary application to the left
+        if (std::distance(kids_it, kids_it_end) < 2) {
+          res = mknary<BSUB>(kids_it, kids_it_end);
+        } else {
+          res = *kids_it;
+          for (++kids_it; kids_it != kids_it_end; ++kids_it)
+            res = mk<BSUB>(res, *kids_it);
+        }
         break;
       case Z3_OP_BMUL:
         res = mknary<BMUL>(kids_it, kids_it_end);

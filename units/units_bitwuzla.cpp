@@ -1547,10 +1547,12 @@ TEST_CASE("bitwuzla.encoding check") {
   CHECK(verdict(mk<EQ>(x, x), env.tm.mk_term(bz::Kind::EQUAL, {tx, other})) ==
         EncodingVerdict::UNCHECKED);
 
-  // -- Z3's encoder keeps only two factors of an n-ary bvmul
-  // -- (ExprToZ.def, case BMUL), while Bitwuzla's term has all three
+  // -- Z3's encoder used to keep only two factors of an n-ary bvmul, and the
+  // -- check said DIFFERENT (seahorn#622). Since upstream 84714fbb it folds
+  // -- every factor, as Bitwuzla's encoder does; bvxor likewise
   Expr z = env.bvc("z", 8);
-  CHECK(own(mknary<BMUL>(ExprVector{x, y, z})) == EncodingVerdict::DIFFERENT);
+  CHECK(own(mknary<BMUL>(ExprVector{x, y, z})) == EncodingVerdict::SAME);
+  CHECK(own(mknary<BXOR>(ExprVector{x, y, z})) == EncodingVerdict::SAME);
 }
 
 TEST_CASE("bitwuzla.encoding check: when it cannot compare") {

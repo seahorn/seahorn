@@ -16,6 +16,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -26,6 +27,7 @@
 #include <iostream>
 #include <limits>
 #include <poll.h>
+#include <stdexcept>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
@@ -33,6 +35,7 @@
 #include <unistd.h>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using namespace expr;
@@ -50,8 +53,155 @@ static llvm::cl::opt<unsigned> CheckEncodingTimeout(
     llvm::cl::desc("Z3 time limit for each check of --horn-bw-check-encoding"),
     llvm::cl::value_desc("ms"), llvm::cl::init(10000), llvm::cl::Hidden);
 
+namespace {
+/// Checks each --horn-bw-opt setting when the command line is parsed, so a
+/// bad one stops seahorn before anything runs
+struct BwOptParser : public llvm::cl::parser<std::string> {
+  explicit BwOptParser(llvm::cl::Option &o)
+      : llvm::cl::parser<std::string>(o) {}
+  bool parse(llvm::cl::Option &o, llvm::StringRef argName, llvm::StringRef arg,
+             std::string &value) {
+    bitwuzla::Options scratch;
+    std::string why = seahorn::solver::setBitwuzlaOption(scratch, arg.str());
+    if (!why.empty())
+      return o.error(why);
+    value = arg.str();
+    return false;
+  }
+};
+} // namespace
+
+static llvm::cl::list<std::string, bool, BwOptParser> BwOpts(
+    "horn-bw-opt",
+    llvm::cl::desc("Set one of Bitwuzla's options for every Bitwuzla solver: "
+                   "NAME=VALUE with the option's long name, e.g. "
+                   "bv-solver=preprop (repeatable)"),
+    llvm::cl::value_desc("name=value"), llvm::cl::ZeroOrMore);
+
 namespace seahorn {
 namespace solver {
+
+/// Why --horn-bw-opt may not set \p o, or nullptr if it may
+static const char *refusedReason(Option o) {
+  switch (o) {
+  case Option::PRODUCE_MODELS:
+  case Option::PRODUCE_UNSAT_ASSUMPTIONS:
+  case Option::PRODUCE_UNSAT_CORES:
+    return "the adapter sets it (models for counterexamples; cores from the "
+           "first check with assumptions)";
+  case Option::TIME_LIMIT_PER:
+    return "the time limit is --horn-bmc-solver-timeout";
+  case Option::PRODUCE_INTERPOLANTS:
+  case Option::INTERPOLANTS_ALGO:
+  case Option::INTERPOLANTS_LIFT:
+  case Option::INTERPOLANTS_SUBST:
+  case Option::INTERPOLANTS_SIMP:
+  case Option::INTERPOLANTS_STATS:
+  case Option::INTERPOLANTS_PRINT_STATS:
+  case Option::DBG_CHECK_INTERPOLANT:
+    return "SeaHorn asks Bitwuzla for no interpolants";
+  case Option::WRITE_AIGER:
+  case Option::WRITE_CNF:
+    return "it writes files";
+  default:
+    return nullptr;
+  }
+}
+
+std::string setBitwuzlaOption(bitwuzla::Options &options,
+                              const std::string &setting) {
+  auto refuse = [&](const std::string &why) {
+    return "'" + setting + "': " + why;
+  };
+  size_t eq = setting.find('=');
+  if (eq == std::string::npos || eq == 0 || eq + 1 == setting.size())
+    return refuse("expected NAME=VALUE");
+  std::string name = setting.substr(0, eq), value = setting.substr(eq + 1);
+  if (!options.is_valid(name))
+    return refuse("Bitwuzla has no option '" + name + "'");
+  Option o = options.option(name.c_str());
+  if (const char *why = refusedReason(o))
+    return refuse(why);
+  if (name != options.lng(o))
+    return refuse(std::string("use the long name, ") + options.lng(o));
+  // -- every instance gets the adapter's terminator (the time limit), and
+  // -- Bitwuzla 0.9.1 throws when it is given to any SAT solver but CaDiCaL
+  // -- (env.cpp:74-80, sat_solver_factory.cpp:82-102)
+  if (o == Option::SAT_SOLVER && value != "cadical")
+    return refuse("only cadical can be stopped at a time limit");
+  try {
+    if (options.is_bool(o)) {
+      std::string v = value;
+      std::transform(v.begin(), v.end(), v.begin(),
+                     [](unsigned char c) { return std::tolower(c); });
+      if (v == "1" || v == "true")
+        options.set(o, uint64_t{1});
+      else if (v == "0" || v == "false")
+        options.set(o, uint64_t{0});
+      else
+        return refuse("expected 0, 1, true or false");
+    } else if (options.is_numeric(o)) {
+      uint64_t n = 0;
+      for (char c : value) {
+        if (c < '0' || c > '9')
+          return refuse("expected a decimal number");
+        uint64_t d = static_cast<uint64_t>(c - '0');
+        if (n > (std::numeric_limits<uint64_t>::max() - d) / 10)
+          return refuse("the number is too large");
+        n = 10 * n + d;
+      }
+      // -- Bitwuzla multiplies the limit in MB by 2^20 unchecked
+      // -- (resource_terminator.cpp:34): a larger one would wrap around
+      if (o == Option::MEMORY_LIMIT &&
+          n > (std::numeric_limits<uint64_t>::max() >> 20))
+        return refuse("at most 17592186044415 (MB)");
+      // -- this setter checks the option's range; the one that takes the
+      // -- value as a string does not (Bitwuzla 0.9.1)
+      options.set(o, n);
+    } else if (options.is_mode(o)) {
+      // -- checks the mode, and that its solver is compiled in
+      options.set(o, value);
+    } else {
+      return refuse("string options are not supported");
+    }
+  } catch (std::exception &ex) {
+    return refuse(ex.what());
+  }
+  return "";
+}
+
+/// The options in \p o that were set (\p set, by option) or whose value is
+/// not Bitwuzla's default, as NAME=VALUE separated by spaces. A setting
+/// equal to the default still counts: Bitwuzla treats an option the user
+/// set differently (e.g. a pp-* option stays on without preprocess)
+static std::string optionsInUse(const bitwuzla::Options &o,
+                                const std::vector<bool> &set) {
+  std::string out;
+  for (int i = 0; i < static_cast<int>(Option::NUM_OPTS); ++i) {
+    bitwuzla::OptionInfo info(o, static_cast<Option>(i));
+    const bool given = set[i];
+    std::string v;
+    if (auto *b = std::get_if<bitwuzla::OptionInfo::Bool>(&info.values)) {
+      if (given || b->cur != b->dflt)
+        v = b->cur ? "1" : "0";
+    } else if (auto *n =
+                   std::get_if<bitwuzla::OptionInfo::Numeric>(&info.values)) {
+      if (given || n->cur != n->dflt)
+        v = std::to_string(n->cur);
+    } else if (auto *m =
+                   std::get_if<bitwuzla::OptionInfo::Mode>(&info.values)) {
+      if (given || m->cur != m->dflt)
+        v = m->cur;
+    } else if (auto *s =
+                   std::get_if<bitwuzla::OptionInfo::String>(&info.values)) {
+      if (given || s->cur != s->dflt)
+        v = s->cur;
+    }
+    if (!v.empty())
+      out += (out.empty() ? "" : " ") + std::string(info.lng) + "=" + v;
+  }
+  return out;
+}
 
 /// Appends one line to the --horn-bw-check-encoding file: the verdict, the
 /// time it took, the process, and the detail
@@ -170,9 +320,54 @@ static std::string oneLine(std::string s) {
 bitwuzla_solver_impl::bitwuzla_solver_impl(uint64_t time_limit_ms)
     : Solver(), m_marshal(m_tm),
       m_self(std::make_shared<bitwuzla_solver_impl *>(this)) {
+  // -- each setting was checked when the command line was parsed
+  // -- (BwOptParser), so none is refused here
+  std::string why = applySettings({BwOpts.begin(), BwOpts.end()});
+  if (!why.empty())
+    llvm::report_fatal_error(llvm::StringRef("--horn-bw-opt " + why));
+  start(time_limit_ms);
+}
+
+bitwuzla_solver_impl::bitwuzla_solver_impl(
+    const std::vector<std::string> &settings, uint64_t time_limit_ms)
+    : Solver(), m_marshal(m_tm),
+      m_self(std::make_shared<bitwuzla_solver_impl *>(this)) {
+  std::string why = applySettings(settings);
+  if (!why.empty())
+    throw std::invalid_argument("--horn-bw-opt " + why);
+  start(time_limit_ms);
+}
+
+std::string
+bitwuzla_solver_impl::applySettings(const std::vector<std::string> &settings) {
   // -- options must be set before the Bitwuzla instance is created. Not
   // -- PRODUCE_UNSAT_ASSUMPTIONS: see enableCores()
   m_options.set(Option::PRODUCE_MODELS, true);
+  m_set.assign(static_cast<size_t>(Option::NUM_OPTS), false);
+  for (const std::string &s : settings) {
+    std::string why = setBitwuzlaOption(m_options, s);
+    if (!why.empty())
+      return why;
+    m_set[static_cast<size_t>(
+        m_options.option(s.substr(0, s.find('=')).c_str()))] = true;
+  }
+  // -- local search proves nothing unsat: it stops at a step limit or at
+  // -- the terminator (bv_prop_solver.cpp:100-107). preprop gets limits of
+  // -- its own unless they are set (option.cpp:851-862)
+  const std::string &bv = m_options.get_mode(Option::BV_SOLVER);
+  auto limit = [&](Option o) -> uint64_t {
+    return bv == "preprop" && !m_set[static_cast<size_t>(o)] ? 1
+                                                             : m_options.get(o);
+  };
+  m_unbounded_search = (bv == "prop" || bv == "preprop") &&
+                       limit(Option::PROP_NPROPS) == 0 &&
+                       limit(Option::PROP_NUPDATES) == 0;
+  return "";
+}
+
+void bitwuzla_solver_impl::start(uint64_t time_limit_ms) {
+  LOG("bw.opts", llvm::errs() << "Bitwuzla options: "
+                              << optionsInUse(m_options, m_set) << "\n");
   m_bzla = newInstance();
   set_timeout(static_cast<unsigned>(
       std::min<uint64_t>(time_limit_ms, std::numeric_limits<unsigned>::max())));
@@ -371,6 +566,12 @@ bitwuzla_solver_impl::solve(const std::vector<bitwuzla::Term> &assumptions) {
   if (m_timeout_ms != 0 && (m_quantified || m_assumed_quantified) &&
       !finishesInTime(assumptions))
     return SolverResult::UNKNOWN;
+  if (m_unbounded_search && m_timeout_ms == 0 && !m_warned_unbounded) {
+    m_warned_unbounded = true;
+    WARN << "Bitwuzla's local search has no step limit and no time limit, "
+            "so a check that is unsat never ends (set prop-nprops or "
+            "prop-nupdates with --horn-bw-opt, or a time limit)";
+  }
   bitwuzla::Result r = bitwuzla::Result::UNKNOWN;
   try {
     m_deadline.start(m_timeout_ms);
@@ -378,6 +579,12 @@ bitwuzla_solver_impl::solve(const std::vector<bitwuzla::Term> &assumptions) {
   } catch (std::exception &ex) {
     m_deadline.stop();
     ERR << "Bitwuzla check failed: " << ex.what();
+    // -- the instance can no longer be trusted: a check under assumptions
+    // -- that throws leaves them asserted (Bitwuzla pops their scope only
+    // -- after a check that returns, bitwuzla.cpp:1619-1632). So every
+    // -- later check answers unknown until reset()
+    if (m_lost.empty())
+      m_lost = std::string("a check failed: ") + ex.what();
     return SolverResult::ERROR;
   }
   m_deadline.stop();
@@ -428,6 +635,8 @@ void bitwuzla_solver_impl::enableCores() {
     return;
   m_cores = true;
   m_options.set(Option::PRODUCE_UNSAT_ASSUMPTIONS, true);
+  LOG("bw.opts", llvm::errs() << "Bitwuzla options: "
+                              << optionsInUse(m_options, m_set) << "\n");
   try {
     std::unique_ptr<bitwuzla::Bitwuzla> fresh = newInstance();
     std::vector<size_t> lv = levels();

@@ -16,6 +16,7 @@
 #include "seahorn/Expr/Smt/MarshalBitwuzla.hh"
 #include "seahorn/Expr/Smt/Z3SolverImpl.hh"
 #include "seahorn/PathBmcMuc.hh"
+#include "seahorn/Support/SeaDebug.h"
 
 #include "bitwuzla/cpp/parser.h"
 #include "boost/lexical_cast.hpp"
@@ -35,7 +36,9 @@
 #include <map>
 #include <poll.h>
 #include <random>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -1046,18 +1049,60 @@ std::string boundedString(const std::function<std::string()> &f, unsigned ms) {
   close(fds[0]);
   return done ? out : std::string("timeout");
 }
+
+/// A configuration of Bitwuzla's options (--horn-bw-opt) for the fuzzers.
+/// A complete one decides what the default decides; local search alone
+/// (bv-solver=prop with a step limit) may answer unknown on anything.
+struct EngineConfig {
+  const char *label;
+  std::vector<std::string> settings;
+  bool complete;
+};
+
+/// The configurations the fuzzers run under, besides the default. A to D
+/// also run in SeaHorn (scratch/run_options.sh); with abstraction from 3
+/// bits on, the fuzzers' small widths get abstracted too
+const std::vector<EngineConfig> &engineConfigs() {
+  static const std::vector<EngineConfig> configs = {
+      {"A", {"bv-solver=preprop"}, true},
+      {"B", {"rewrite-level=0", "preprocess=0"}, true},
+      {"C",
+       {"abstraction-bv-size=3", "abstraction-bvadd=1", "abstraction-ite=1",
+        "abstraction-eager-refine=1", "abstraction-inc-bitblast=1"},
+       true},
+      {"D",
+       {"rewrite-level=1", "pp-contr-ands=1", "pp-elim-bvudiv=1",
+        "pp-embedded=0", "pp-skeleton-preproc=0",
+        "pp-variable-subst-norm-diseq=1", "pp-variable-subst-norm-bv-ineq=1",
+        "seed=7", "check-model=1", "check-unsat-core=1"},
+       true},
+      {"E",
+       {"bv-solver=prop", "prop-nprops=2000", "prop-path-sel=random",
+        "prop-const-bits=0", "prop-sext=0", "prop-ineq-bounds=0",
+        "prop-opt-lt-concat-sext=1"},
+       false},
+      {"F",
+       {"abstraction-bv-size=3", "abstraction-assert=1",
+        "abstraction-value-only=1", "abstraction-value-limit=0",
+        "abstraction-initial-lemmas=1", "abstraction-assert-refs=1",
+        "nthreads=2"},
+       true},
+  };
+  return configs;
+}
 } // namespace
 
-TEST_CASE("bitwuzla.random formulas agree with z3") {
-  // -- BITWUZLA_FUZZ_N formulas from seed BITWUZLA_FUZZ_SEED; each formula f
-  // -- and its negation are solved by the adapter and by Z3. Every sat answer
-  // -- is also certified: Z3 checks f under Bitwuzla's values of f's constants.
-  // -- Bitwuzla may answer unknown, but only on an equality of arrays with a
-  // -- const-array (it does not fully support those).
+/// The random-formula fuzzer: \p n formulas from \p seed, each with its
+/// negation, on an adapter with Bitwuzla options \p settings. \p label names
+/// a run under engine options; the default run (empty label) also checks
+/// the generator. With \p complete false, unknown may be the answer to
+/// anything (it is counted).
+static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
+                                      unsigned seed, unsigned n,
+                                      const std::string &label, bool complete) {
   Env env;
   EZ3 z3(env.efac);
-  RandomFormulas gen(env, envOr("BITWUZLA_FUZZ_SEED", 1));
-  const unsigned n = envOr("BITWUZLA_FUZZ_N", 300);
+  RandomFormulas gen(env, seed);
   // -- Z3's time limit for each formula check
   const unsigned check_ms = envOr("BITWUZLA_FUZZ_CHECK_MS", 10000);
 
@@ -1066,7 +1111,7 @@ TEST_CASE("bitwuzla.random formulas agree with z3") {
   // -- check that runs out is unknown.
   const unsigned solve_ms = envOr("BITWUZLA_FUZZ_SOLVE_MS", 5000);
   const unsigned wall_ms = 4 * solve_ms;
-  bitwuzla_solver_impl adapter;
+  bitwuzla_solver_impl adapter(settings);
   adapter.set_timeout(solve_ms);
   Solver &s = adapter;
   ZParams<EZ3> zparams(z3);
@@ -1149,18 +1194,18 @@ TEST_CASE("bitwuzla.random formulas agree with z3") {
     }
     if (r == SolverResult::UNKNOWN) {
       ++bw_unknown;
-      if (!quantified && (!hasArrayEquality(f) || !anySubterm(f, [](Expr x) {
-            return isOpX<CONST_ARRAY>(x);
-          }))) {
+      if (complete && !quantified &&
+          (!hasArrayEquality(f) ||
+           !anySubterm(f, [](Expr x) { return isOpX<CONST_ARRAY>(x); }))) {
         ++unexplained_unknown;
-        MESSAGE("formula " << i << ": Bitwuzla answers unknown");
+        MESSAGE(label << " formula " << i << ": Bitwuzla answers unknown");
       }
       continue;
     }
     if (r != (zr ? SolverResult::SAT : SolverResult::UNSAT)) {
       ++disagreements;
-      MESSAGE("formula " << i << " (seed " << envOr("BITWUZLA_FUZZ_SEED", 1)
-                         << "): z3 says " << (zr ? "sat" : "unsat"));
+      MESSAGE(label << " formula " << i << " (seed " << seed << "): z3 says "
+                    << (zr ? "sat" : "unsat"));
       continue;
     }
     if (r == SolverResult::UNSAT) {
@@ -1303,23 +1348,23 @@ TEST_CASE("bitwuzla.random formulas agree with z3") {
       }
     }
   }
-  MESSAGE((2 * n) << " formulas: " << sat << " sat, " << unsat << " unsat, "
-                  << z3_unknown << " unknown to z3, " << bw_unknown
-                  << " unknown to Bitwuzla (" << unexplained_unknown
-                  << " unexplained), " << with_arrays
-                  << " with arrays; encoding check: "
-                  << encoding[EncodingVerdict::SAME]
-                  << " same; model: " << evaluated << " terms evaluated ("
-                  << arrays_compared << " arrays), " << value_mismatches
-                  << " differ from z3, " << non_values << " not values, "
-                  << refused << " refused (array equality), " << not_refused
-                  << " not refused; " << refused_models
-                  << " sat models without values (narrow array equality or "
-                     "quantifier); "
-                  << with_lambdas << " with lambdas, " << with_quantifiers
-                  << " with quantifiers, " << functions_refused
-                  << " functions without value; " << bw_timeouts
-                  << " quantified checks killed after " << wall_ms << " ms");
+  MESSAGE((label.empty() ? "" : "engine options " + label + ": ")
+          << (2 * n) << " formulas: " << sat << " sat, " << unsat << " unsat, "
+          << z3_unknown << " unknown to z3, " << bw_unknown
+          << " unknown to Bitwuzla (" << unexplained_unknown
+          << " unexplained), " << with_arrays
+          << " with arrays; encoding check: " << encoding[EncodingVerdict::SAME]
+          << " same; model: " << evaluated << " terms evaluated ("
+          << arrays_compared << " arrays), " << value_mismatches
+          << " differ from z3, " << non_values << " not values, " << refused
+          << " refused (array equality), " << not_refused << " not refused; "
+          << refused_models
+          << " sat models without values (narrow array equality or "
+             "quantifier); "
+          << with_lambdas << " with lambdas, " << with_quantifiers
+          << " with quantifiers, " << functions_refused
+          << " functions without value; " << bw_timeouts
+          << " quantified checks killed after " << wall_ms << " ms");
   // -- every formula Bitwuzla got is Z3's formula, not only equisatisfiable
   CHECK(encoding[EncodingVerdict::SAME] == 2 * n);
   CHECK(not_encoded == 0);
@@ -1327,8 +1372,10 @@ TEST_CASE("bitwuzla.random formulas agree with z3") {
         2 * n);
   CHECK(disagreements == 0);
   // -- unknown only where Bitwuzla says it is incomplete, and rarely
-  CHECK(unexplained_unknown == 0);
-  CHECK(bw_unknown <= 2 * n / 10);
+  if (complete) {
+    CHECK(unexplained_unknown == 0);
+    CHECK(bw_unknown <= 2 * n / 10);
+  }
   CHECK(not_refused == 0);
   CHECK(bad_models == 0);
   CHECK(z3_unknown_plain == 0);
@@ -1336,6 +1383,15 @@ TEST_CASE("bitwuzla.random formulas agree with z3") {
   CHECK(value_mismatches == 0);
   // -- every sat formula has at least one term
   CHECK(evaluated >= sat);
+  if (!label.empty()) {
+    // -- under engine options: the configuration decided formulas of both
+    // -- kinds (local search alone, sat ones). The generator is the default
+    // -- run's to check
+    CHECK(sat >= 2 * n / 10);
+    if (complete)
+      CHECK(unsat >= 2 * n / 10);
+    return;
+  }
   // -- the generator must produce both kinds, and arrays, or the test proves
   // -- little
   // -- (of the 2n formulas: a quarter each; until 1.6 this was an eighth)
@@ -1344,6 +1400,27 @@ TEST_CASE("bitwuzla.random formulas agree with z3") {
   CHECK(with_arrays >= 2 * n / 4);
   CHECK(with_lambdas >= 2 * n / 4);
   CHECK(with_quantifiers >= 2 * n / 10);
+}
+
+TEST_CASE("bitwuzla.random formulas agree with z3") {
+  // -- BITWUZLA_FUZZ_N formulas from seed BITWUZLA_FUZZ_SEED; each formula f
+  // -- and its negation are solved by the adapter and by Z3. Every sat answer
+  // -- is also certified: Z3 checks f under Bitwuzla's values of f's constants.
+  // -- Bitwuzla may answer unknown, but only on an equality of arrays with a
+  // -- const-array (it does not fully support those).
+  randomFormulasAgreeWithZ3({}, envOr("BITWUZLA_FUZZ_SEED", 1),
+                            envOr("BITWUZLA_FUZZ_N", 300), "", true);
+}
+
+TEST_CASE("bitwuzla.random formulas under engine options") {
+  // -- the same, under each configuration of engineConfigs(): BITWUZLA_FUZZ_
+  // -- OPT_N formulas each (and their negations), from a seed of its own
+  const unsigned seed = envOr("BITWUZLA_FUZZ_SEED", 1);
+  const unsigned n = envOr("BITWUZLA_FUZZ_OPT_N", 50);
+  unsigned k = 0;
+  for (const EngineConfig &c : engineConfigs())
+    randomFormulasAgreeWithZ3(c.settings, seed + 7919 * ++k, n, c.label,
+                              c.complete);
 }
 
 namespace {
@@ -4823,24 +4900,21 @@ TEST_CASE("bitwuzla.beta reduction") {
   CHECK_FALSE(has(deep, bz::Kind::APPLY));
 }
 
-TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
-  // -- BITWUZLA_FUZZ_N random scripts from seed BITWUZLA_FUZZ_SEED. Each
-  // -- resets the adapter and takes 16 random steps (add, push, pop, check,
-  // -- check_with_assumptions, to_smt_lib) over the random-formula
-  // -- generator's formulas. Every answer is compared with Z3's on the
-  // -- assertions of the scopes still open and the assumptions; Z3 checks
-  // -- every core and every model; both parsers read every printed formula.
+/// The random-script fuzzer: \p scripts scripts from \p seed on an adapter
+/// with Bitwuzla options \p settings; \p label and \p complete as for
+/// randomFormulasAgreeWithZ3()
+static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
+                                     unsigned seed, unsigned scripts,
+                                     const std::string &label, bool complete) {
   Env env;
   OpenEZ3 z3(env.efac);
-  const unsigned seed = envOr("BITWUZLA_FUZZ_SEED", 1);
-  const unsigned scripts = std::max(1u, envOr("BITWUZLA_FUZZ_N", 300));
   const unsigned solve_ms = envOr("BITWUZLA_FUZZ_SOLVE_MS", 5000);
   const unsigned wall_ms = 4 * solve_ms;
   // -- formulas other than the first fuzzer's, for the same seed
   RandomFormulas gen(env, seed + 1000003);
   std::mt19937 rng(seed);
   auto pick = [&](unsigned n) { return uniformBelow(rng, n); };
-  bitwuzla_solver_impl adapter;
+  bitwuzla_solver_impl adapter(settings);
   adapter.set_timeout(solve_ms);
   Solver &s = adapter;
   // -- plan 2.2: a quarter of the checks run under a short limit (1-50 ms),
@@ -5068,7 +5142,7 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
         constArraySeen = constArraySeen || constArrayEq;
         if (r == SolverResult::UNKNOWN) {
           ++bw_unknown;
-          if (!quantified && !constArrayEq) {
+          if (complete && !quantified && !constArrayEq) {
             std::string text;
             for (Expr e : all)
               text += "\n  assertion: " + boost::lexical_cast<std::string>(*e);
@@ -5076,7 +5150,7 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
               text += "\n  assumption: " + boost::lexical_cast<std::string>(*e);
             // -- the same check on an adapter with no earlier checks: an
             // -- answer there means the unknown comes from this one's history
-            bitwuzla_solver_impl fresh(solve_ms);
+            bitwuzla_solver_impl fresh(settings, solve_ms);
             for (Expr e : all)
               fresh.add(e);
             SolverResult fr = as.empty()
@@ -5249,43 +5323,42 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
       MESSAGE("script " << k << ": a formula is not encoded");
     }
   }
-  MESSAGE(scripts << " scripts: " << checks << " checks (" << in_scope
-                  << " in a scope, " << assumed << " with assumptions): " << sat
-                  << " sat, " << unsat << " unsat, " << bw_unknown
-                  << " unknown to Bitwuzla (" << unexplained_unknown
-                  << " unexplained, " << history_unknown
-                  << " after an earlier const-array equality, " << bw_timeouts
-                  << " killed), " << z3_unknown << " unknown to z3, "
-                  << disagreements << " disagreements; cores: " << cores << " ("
-                  << smaller_cores << " smaller than the assumptions), "
-                  << bad_cores << " bad, " << cores_undecided
-                  << " undecided; models: " << models << " checked, "
-                  << bad_models << " bad, " << non_values << " without values, "
-                  << refused_models << " refused; printed: " << prints << ", "
-                  << printed[EncodingVerdict::SAME] << " same and "
-                  << printed_quantified[EncodingVerdict::SAME]
-                  << " with a quantifier same ("
-                  << printed_quantified[EncodingVerdict::UNDECIDED]
-                  << " undecided), " << print_errors << " not read, "
-                  << print_disagreements << " disagree, " << print_unknown
-                  << " unknown, " << print_lambdas
-                  << " with lambda; failure paths: " << bad_adds
-                  << " assertions not encoded, " << bad_assumption_checks
-                  << " checks with a bad assumption, " << lost_pops
-                  << " pops with no scope, " << forced_checks << " checks and "
-                  << forced_prints << " prints that had to fail, "
-                  << forced_wrong
-                  << " did not; short limits (1-50 ms): " << short_checks
-                  << " checks, " << short_unknown << " ran out");
+  MESSAGE((label.empty() ? "" : "engine options " + label + ": ")
+          << scripts << " scripts: " << checks << " checks (" << in_scope
+          << " in a scope, " << assumed << " with assumptions): " << sat
+          << " sat, " << unsat << " unsat, " << bw_unknown
+          << " unknown to Bitwuzla (" << unexplained_unknown << " unexplained, "
+          << history_unknown << " after an earlier const-array equality, "
+          << bw_timeouts << " killed), " << z3_unknown << " unknown to z3, "
+          << disagreements << " disagreements; cores: " << cores << " ("
+          << smaller_cores << " smaller than the assumptions), " << bad_cores
+          << " bad, " << cores_undecided << " undecided; models: " << models
+          << " checked, " << bad_models << " bad, " << non_values
+          << " without values, " << refused_models << " refused; printed: "
+          << prints << ", " << printed[EncodingVerdict::SAME] << " same and "
+          << printed_quantified[EncodingVerdict::SAME]
+          << " with a quantifier same ("
+          << printed_quantified[EncodingVerdict::UNDECIDED] << " undecided), "
+          << print_errors << " not read, " << print_disagreements
+          << " disagree, " << print_unknown << " unknown, " << print_lambdas
+          << " with lambda; failure paths: " << bad_adds
+          << " assertions not encoded, " << bad_assumption_checks
+          << " checks with a bad assumption, " << lost_pops
+          << " pops with no scope, " << forced_checks << " checks and "
+          << forced_prints << " prints that had to fail, " << forced_wrong
+          << " did not; short limits (1-50 ms): " << short_checks << " checks, "
+          << short_unknown << " ran out");
   CHECK(not_encoded == 0);
   CHECK(disagreements == 0);
-  CHECK(unexplained_unknown == 0);
   // -- the limit acts (with enough checks under a short one to tell)
   if (short_checks >= 40)
     CHECK(short_unknown > 0);
-  // -- (of the checks under the normal limit, as before plan 2.2: the
-  // -- unknowns under a short limit are counted apart)
-  CHECK(bw_unknown <= (checks - short_checks) / 10);
+  if (complete) {
+    CHECK(unexplained_unknown == 0);
+    // -- (of the checks under the normal limit, as before plan 2.2: the
+    // -- unknowns under a short limit are counted apart)
+    CHECK(bw_unknown <= (checks - short_checks) / 10);
+  }
   CHECK(z3_unknown_plain == 0);
   CHECK(bad_cores == 0);
   CHECK(bad_models == 0);
@@ -5299,6 +5372,18 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
   CHECK(printed_quantified[EncodingVerdict::DIFFERENT] == 0);
   CHECK(printed_quantified[EncodingVerdict::UNCHECKED] == 0);
   CHECK(forced_wrong == 0);
+  // -- under engine options: the configuration decided checks of both kinds
+  // -- and gave cores (local search alone, sat ones). The script generator
+  // -- is the default run's to check: with fewer scripts, a failure path
+  // -- taken once or twice in a run may not be taken at all
+  if (!label.empty()) {
+    CHECK(sat >= checks / 10);
+    if (complete) {
+      CHECK(unsat >= checks / 10);
+      CHECK(cores > 0);
+    }
+    return;
+  }
   CHECK(bad_adds > 0);
   CHECK(bad_assumption_checks > 0);
   CHECK(lost_pops > 0);
@@ -5308,6 +5393,412 @@ TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
   CHECK(cores > 0);
   CHECK(smaller_cores >= cores / 10);
   CHECK(prints > 0);
+}
+
+TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
+  // -- BITWUZLA_FUZZ_N random scripts from seed BITWUZLA_FUZZ_SEED. Each
+  // -- resets the adapter and takes 16 random steps (add, push, pop, check,
+  // -- check_with_assumptions, to_smt_lib) over the random-formula
+  // -- generator's formulas. Every answer is compared with Z3's on the
+  // -- assertions of the scopes still open and the assumptions; Z3 checks
+  // -- every core and every model; both parsers read every printed formula.
+  randomScriptsAgreeWithZ3({}, envOr("BITWUZLA_FUZZ_SEED", 1),
+                           std::max(1u, envOr("BITWUZLA_FUZZ_N", 300)), "",
+                           true);
+}
+
+TEST_CASE("bitwuzla.random scripts under engine options") {
+  // -- the same, under each configuration of engineConfigs():
+  // -- BITWUZLA_FUZZ_OPT_N scripts each, from a seed of its own
+  const unsigned seed = envOr("BITWUZLA_FUZZ_SEED", 1);
+  const unsigned n = std::max(1u, envOr("BITWUZLA_FUZZ_OPT_N", 50));
+  unsigned k = 0;
+  for (const EngineConfig &c : engineConfigs())
+    randomScriptsAgreeWithZ3(c.settings, seed + 7919 * ++k, n, c.label,
+                             c.complete);
+}
+
+// -- Bitwuzla's own options (--horn-bw-opt)
+
+TEST_CASE("bitwuzla.engine option settings are checked") {
+  using seahorn::solver::setBitwuzlaOption;
+  // -- refused, with a message that names the setting
+  auto refused = [](const std::string &setting) {
+    bitwuzla::Options o;
+    std::string why = setBitwuzlaOption(o, setting);
+    CHECK_MESSAGE(!why.empty(), setting);
+    CHECK_MESSAGE(why.find("'" + setting + "'") != std::string::npos,
+                  setting << ": " << why);
+  };
+  for (const char *bad :
+       {// -- the form, and the name
+        "no-such-option=1", "S=cadical", "j=2", "rwl=1", "m=0", "sat-solver",
+        "=1", "sat-solver=", "", "=", "seed=1=2",
+        // -- an empty value of each kind
+        "seed=", "rewrite-level=", "memory-limit=", "bv-solver=",
+        // -- Booleans
+        "preprocess=yes", "preprocess=2", "preprocess=", "preprocess=truee",
+        // -- numbers: not decimal digits, too large, out of range
+        "rewrite-level=-1", "rewrite-level=+1", "rewrite-level= 1",
+        "rewrite-level=1x", "rewrite-level=0x1", "seed=1.5",
+        "memory-limit=18446744073709551616",
+        "memory-limit=18446744073709551615", "memory-limit=17592186044416",
+        "seed=99999999999999999999999", "rewrite-level=3", "nthreads=0",
+        "abstraction-bv-size=2", "seed=4294967296", "verbosity=5",
+        "prop-prob-pick-rand-input=1001",
+        // -- modes: not in the list, wrong case, not compiled in
+        "bv-solver=bitblaster", "bv-solver=PROP", "sat-solver=kissat",
+        "sat-solver=cms", "sat-solver=gimsatul", "prop-path-sel=1",
+        // -- the 14 options the adapter keeps for itself
+        "produce-models=0", "produce-models=1", "produce-unsat-assumptions=1",
+        "produce-unsat-cores=1", "time-limit-per=1000",
+        "produce-interpolants=1", "interpolants-algo=pudlak",
+        "interpolants-lift=0", "interpolants-subst=1", "interpolants-simp=1",
+        "interpolants-stats=1", "interpolants-print-stats=1",
+        "check-interpolant=1", "write-aiger=f.aig", "write-cnf=f.cnf"})
+    refused(bad);
+
+  // -- accepted, also at the edges of each range
+  auto accepted = [](const std::string &setting) {
+    bitwuzla::Options o;
+    std::string why = setBitwuzlaOption(o, setting);
+    CHECK_MESSAGE(why.empty(), setting << ": " << why);
+    return o;
+  };
+  for (const char *good : {"rewrite-level=0",
+                           "rewrite-level=2",
+                           "rewrite-level=00",
+                           "nthreads=1",
+                           "abstraction-bv-size=3",
+                           "seed=0",
+                           "seed=4294967295",
+                           "verbosity=4",
+                           "memory-limit=17592186044415",
+                           "preprocess=0",
+                           "preprocess=1",
+                           "preprocess=true",
+                           "preprocess=false",
+                           "preprocess=TRUE",
+                           "preprocess=False",
+                           "bv-solver=prop",
+                           "bv-solver=preprop",
+                           "bv-solver=bitblast",
+                           "sat-solver=cadical",
+                           "prop-path-sel=random",
+                           "check-model=1",
+                           "check-unsat-core=1",
+                           "pp-elim-bvudiv=1",
+                           "abstraction-bvmul=0",
+                           "log-level=0",
+                           "dbg-rw-node-thresh=10"})
+    accepted(good);
+
+  // -- the values set are the values asked for
+  using bitwuzla::Option;
+  CHECK(accepted("rewrite-level=1").get(Option::REWRITE_LEVEL) == 1);
+  CHECK(accepted("seed=4294967295").get(Option::SEED) == 4294967295u);
+  CHECK(accepted("memory-limit=17592186044415").get(Option::MEMORY_LIMIT) ==
+        17592186044415u);
+  CHECK(accepted("preprocess=FALSE").get(Option::PREPROCESS) == 0);
+  CHECK(accepted("preprocess=true").get(Option::PREPROCESS) == 1);
+  CHECK(accepted("abstraction=0").get(Option::ABSTRACTION) == 0);
+  CHECK(accepted("bv-solver=preprop").get_mode(Option::BV_SOLVER) == "preprop");
+  // -- a short name of a refused option gets the refusal's own reason
+  {
+    bitwuzla::Options o;
+    CHECK(setBitwuzlaOption(o, "m=0").find("the adapter sets it") !=
+          std::string::npos);
+    CHECK(setBitwuzlaOption(o, "T=100").find("--horn-bmc-solver-timeout") !=
+          std::string::npos);
+  }
+  // -- a refused setting leaves the options as they were
+  {
+    bitwuzla::Options o;
+    CHECK_FALSE(setBitwuzlaOption(o, "rewrite-level=3").empty());
+    CHECK(o.get(Option::REWRITE_LEVEL) == 2);
+    CHECK_FALSE(setBitwuzlaOption(o, "produce-models=1").empty());
+    CHECK(o.get(Option::PRODUCE_MODELS) == 0);
+  }
+
+  // -- the constructor that takes settings throws for a refused one
+  auto make = [](const std::vector<std::string> &settings) {
+    bitwuzla_solver_impl b(settings);
+  };
+  CHECK_THROWS_AS(make({"S=cadical"}), std::invalid_argument);
+  CHECK_THROWS_AS((make({"seed=1", "produce-models=0"})),
+                  std::invalid_argument);
+  CHECK_NOTHROW(make({}));
+  CHECK_NOTHROW(make({"seed=1", "bv-solver=preprop", "rewrite-level=0"}));
+}
+
+namespace {
+/// X * Y = n with 1 < X, Y < 256 over 16 bits (no overflow): unsat for the
+/// prime 65521, sat for 391 = 17 * 23. Unsat needs a proof, which local
+/// search cannot give; sat needs the SAT solver
+ExprVector factoring(Env &env, long n) {
+  Expr X = env.bvc("X", 16), Y = env.bvc("Y", 16);
+  return {mk<EQ>(mk<BMUL>(X, Y), env.num(n, 16)), mk<BUGT>(X, env.num(1, 16)),
+          mk<BUGT>(Y, env.num(1, 16)), mk<BULT>(X, env.num(256, 16)),
+          mk<BULT>(Y, env.num(256, 16))};
+}
+} // namespace
+
+TEST_CASE("bitwuzla.engine options reach every instance") {
+  Env env;
+  const ExprVector prime = factoring(env, 65521);
+  const ExprVector composite = factoring(env, 391);
+  auto addAll = [](Solver &s, const ExprVector &es) {
+    for (Expr e : es)
+      CHECK(s.add(e));
+  };
+  // -- local search alone gives up (unknown) where the default proves unsat:
+  // -- on the first instance, on the one reset() builds, and on the one the
+  // -- first check with assumptions builds (and later checks there)
+  for (bool local : {false, true}) {
+    CAPTURE(local);
+    bitwuzla_solver_impl b(
+        local ? std::vector<std::string>{"bv-solver=prop", "prop-nprops=1000"}
+              : std::vector<std::string>{});
+    Solver &s = b;
+    const SolverResult expected =
+        local ? SolverResult::UNKNOWN : SolverResult::UNSAT;
+    addAll(s, prime);
+    CHECK(s.check() == expected);
+    s.reset();
+    addAll(s, prime);
+    CHECK(s.check() == expected);
+    s.reset();
+    addAll(s, ExprVector(prime.begin() + 1, prime.end()));
+    CHECK(s.check_with_assumptions(lits({prime[0]})) == expected);
+    CHECK(s.check() == SolverResult::SAT);
+    CHECK(s.check_with_assumptions(lits({prime[0]})) == expected);
+    // -- and after the reset that ends the assumption instance
+    s.reset();
+    addAll(s, prime);
+    CHECK(s.check() == expected);
+  }
+  // -- a memory limit of 1 MB stops a check that needs the SAT solver
+  for (bool limited : {false, true}) {
+    CAPTURE(limited);
+    bitwuzla_solver_impl b(limited ? std::vector<std::string>{"memory-limit=1"}
+                                   : std::vector<std::string>{});
+    Solver &s = b;
+    const SolverResult expected =
+        limited ? SolverResult::UNKNOWN : SolverResult::SAT;
+    addAll(s, composite);
+    CHECK(s.check() == expected);
+    s.reset();
+    addAll(s, composite);
+    CHECK(s.check() == expected);
+  }
+  // -- a later setting of an option replaces an earlier one
+  {
+    bitwuzla_solver_impl b(
+        {"bv-solver=prop", "prop-nprops=1000", "bv-solver=bitblast"});
+    Solver &s = b;
+    addAll(s, prime);
+    CHECK(s.check() == SolverResult::UNSAT);
+  }
+  // -- Bitwuzla's own model check does not turn a good answer into an error,
+  // -- and the model still has values
+  {
+    bitwuzla_solver_impl b({"check-model=1", "check-unsat-core=1"});
+    Solver &s = b;
+    addAll(s, composite);
+    REQUIRE(s.check() == SolverResult::SAT);
+    auto m = s.get_model();
+    Expr x = m->eval(env.bvc("X", 16), true),
+         y = m->eval(env.bvc("Y", 16), true);
+    CHECK(bv::is_bvnum(x));
+    CHECK(bv::is_bvnum(y));
+    s.reset();
+    addAll(s, ExprVector(prime.begin() + 1, prime.end()));
+    CHECK(s.check_with_assumptions(lits({prime[0]})) == SolverResult::UNSAT);
+    ExprVector core;
+    s.unsat_core(core);
+    CHECK(core.size() == 1);
+  }
+}
+
+TEST_CASE("bitwuzla.--horn-bw-opt") {
+  // -- the option as the command line sets it: each value is checked by its
+  // -- parser, and the constructor without settings applies the values kept
+  auto &registered = llvm::cl::getRegisteredOptions();
+  REQUIRE(registered.count("horn-bw-opt"));
+  llvm::cl::Option *opt = registered["horn-bw-opt"];
+  // -- cleared again however the test ends, for the other tests
+  struct Reset {
+    llvm::cl::Option *o;
+    ~Reset() { o->reset(); }
+  } reset{opt};
+  opt->reset();
+  Env env;
+  const ExprVector prime = factoring(env, 65521);
+  auto answer = [&]() {
+    bitwuzla_solver_impl b;
+    Solver &s = b;
+    for (Expr e : prime)
+      CHECK(s.add(e));
+    return s.check();
+  };
+  CHECK(answer() == SolverResult::UNSAT);
+  // -- a refused value is a parse error (true), and is not kept
+  CHECK(opt->addOccurrence(1, "horn-bw-opt", "S=prop"));
+  CHECK(opt->addOccurrence(2, "horn-bw-opt", "produce-models=0"));
+  CHECK(opt->addOccurrence(3, "horn-bw-opt", "prop-nprops=x"));
+  CHECK(answer() == SolverResult::UNSAT);
+  // -- accepted values are kept and reach the solver
+  CHECK_FALSE(opt->addOccurrence(4, "horn-bw-opt", "bv-solver=prop"));
+  CHECK_FALSE(opt->addOccurrence(5, "horn-bw-opt", "prop-nprops=1000"));
+  CHECK(answer() == SolverResult::UNKNOWN);
+  opt->reset();
+  CHECK(answer() == SolverResult::UNSAT);
+}
+
+TEST_CASE("bitwuzla.a check that throws") {
+  // -- with check-model, Bitwuzla checks its own model and throws when the
+  // -- model is wrong, as it is for q = (all7 = c7) over 2-bit indices (q
+  // -- must be true; Bitwuzla 0.9.1's model says false). The check answers
+  // -- ERROR. Bitwuzla may then be in any state (a check under assumptions
+  // -- that throws leaves them asserted), so every later check answers
+  // -- unknown until reset()
+  Env env;
+  using namespace op::array;
+  Expr q = env.boolc("q"), x = env.bvc("x", 8);
+  Expr c3 = constArray(env.bvsort(2), env.num(3, 8));
+  Expr c7 = constArray(env.bvsort(2), env.num(7, 8));
+  Expr all7 = c3;
+  for (unsigned n = 0; n < 4; ++n)
+    all7 = store(all7, env.num(n, 2), env.num(7, 8));
+  const Expr wrongModel = mk<EQ>(q, mk<EQ>(all7, c7));
+  const Expr plain = mk<EQ>(x, env.num(1, 8));
+
+  bitwuzla_solver_impl b({"check-model=1"});
+  Solver &s = b;
+  CHECK(s.add(wrongModel));
+  SolverResult r = SolverResult::SAT;
+  std::string err = stderrOf([&] { r = s.check(); });
+  CHECK(r == SolverResult::ERROR);
+  CHECK(err.find("model check failed") != std::string::npos);
+  // -- later checks answer unknown, even of what is plainly sat
+  CHECK(s.add(plain));
+  CHECK(s.check() == SolverResult::UNKNOWN);
+  CHECK(s.check_with_assumptions(lits({plain})) == SolverResult::UNKNOWN);
+  s.push();
+  CHECK(s.check() == SolverResult::UNKNOWN);
+  // -- until reset()
+  s.reset();
+  CHECK(s.add(plain));
+  CHECK(s.check() == SolverResult::SAT);
+
+  // -- under assumptions: whatever the check that met the wrong model
+  // -- answers, the next one, under not q, must not answer unsat (it is sat
+  // -- unless the first assumption stayed asserted). With unsat assumptions
+  // -- on, which an assumption check turns on, Bitwuzla 0.9.1 answers
+  // -- unknown here instead of throwing (no input is known that makes such
+  // -- a check throw), so this part guards the outcome, not the ERROR path
+  s.reset();
+  SolverResult first = SolverResult::SAT;
+  stderrOf([&] { first = s.check_with_assumptions(lits({wrongModel})); });
+  SolverResult second = s.check_with_assumptions(lits({mk<NEG>(q)}));
+  CAPTURE(int(first));
+  CHECK(second != SolverResult::UNSAT);
+  if (first == SolverResult::ERROR)
+    CHECK(second == SolverResult::UNKNOWN);
+  else
+    CHECK(second == SolverResult::SAT);
+}
+
+TEST_CASE("bitwuzla.local search with no limit") {
+  // -- local search proves nothing unsat, so with no step limit and no time
+  // -- limit an unsat check never ends: the first check warns about it
+  Env env;
+  const ExprVector composite = factoring(env, 391);
+  auto warns = [&](const std::vector<std::string> &settings, unsigned ms) {
+    bitwuzla_solver_impl b(settings);
+    Solver &s = b;
+    if (ms)
+      s.set_timeout(ms);
+    for (Expr e : composite)
+      CHECK(s.add(e));
+    SolverResult r1 = SolverResult::UNKNOWN, r2 = SolverResult::UNKNOWN;
+    std::string first = stderrOf([&] { r1 = s.check(); });
+    std::string second = stderrOf([&] { r2 = s.check(); });
+    CHECK(r1 == SolverResult::SAT);
+    CHECK(r2 == SolverResult::SAT);
+    // -- once per solver
+    CHECK(second.find("local search") == std::string::npos);
+    return first.find("local search has no step limit") != std::string::npos;
+  };
+  CHECK(warns({"bv-solver=prop"}, 0));
+  CHECK(warns({"bv-solver=preprop", "prop-nprops=0", "prop-nupdates=0"}, 0));
+  CHECK(warns({"bv-solver=prop", "prop-nprops=0"}, 0));
+  // -- a limit of either kind, preprop's own limits, or no local search
+  CHECK_FALSE(warns({"bv-solver=prop"}, 60000));
+  CHECK_FALSE(warns({"bv-solver=prop", "prop-nprops=100000"}, 0));
+  CHECK_FALSE(warns({"bv-solver=prop", "prop-nupdates=100000"}, 0));
+  CHECK_FALSE(warns({"bv-solver=preprop"}, 0));
+  CHECK_FALSE(warns({"bv-solver=preprop", "prop-nprops=0"}, 0));
+  CHECK_FALSE(warns({"bv-solver=prop", "bv-solver=bitblast"}, 0));
+  CHECK_FALSE(warns({}, 0));
+}
+
+TEST_CASE("bitwuzla.--log=bw.opts") {
+  // -- the options each solver's instances get: the adapter's own, and every
+  // -- option set, even to its default (Bitwuzla treats it as set)
+  const bool flag = seahorn::SeaLogFlag;
+  const bool had = seahorn::SeaLog.count("bw.opts") > 0;
+  seahorn::SeaEnableLog("bw.opts");
+  struct Restore {
+    bool flag, had;
+    ~Restore() {
+      if (!had)
+        seahorn::SeaLog.erase("bw.opts");
+      seahorn::SeaLogFlag = flag;
+    }
+  } restore{flag, had};
+  // -- the option sets logged while \p f runs
+  auto logged = [](const std::function<void()> &f) {
+    std::vector<std::set<std::string>> out;
+    std::istringstream in(stderrOf(f));
+    for (std::string line; std::getline(in, line);) {
+      const std::string prefix = "Bitwuzla options: ";
+      if (line.rfind(prefix, 0) != 0)
+        continue;
+      std::istringstream words(line.substr(prefix.size()));
+      std::set<std::string> set;
+      for (std::string w; words >> w;)
+        set.insert(w);
+      out.push_back(set);
+    }
+    return out;
+  };
+  using Sets = std::vector<std::set<std::string>>;
+  // -- (b({}) would pick the constructor that reads --horn-bw-opt)
+  CHECK(logged([] { bitwuzla_solver_impl b(std::vector<std::string>{}); }) ==
+        Sets{{"produce-models=1"}});
+  CHECK(logged([] {
+          bitwuzla_solver_impl b({"preprocess=0", "pp-embedded=1", "seed=7",
+                                  "seed=8", "rewrite-level=2",
+                                  "bv-solver=preprop"});
+        }) == Sets{{"produce-models=1", "preprocess=0", "pp-embedded=1",
+                    "seed=8", "rewrite-level=2", "bv-solver=preprop"}});
+  // -- again when the first check with assumptions turns cores on; not
+  // -- after reset()
+  Env env;
+  Expr x = env.bvc("x", 8);
+  CHECK(logged([&] {
+          bitwuzla_solver_impl b({"abstraction=0"});
+          Solver &s = b;
+          CHECK(s.add(mk<BULT>(x, env.num(3, 8))));
+          CHECK(s.check() == SolverResult::SAT);
+          CHECK(s.check_with_assumptions(lits({mk<EQ>(x, env.num(1, 8))})) ==
+                SolverResult::SAT);
+          s.reset();
+          CHECK(s.check() == SolverResult::SAT);
+        }) == Sets{{"produce-models=1", "abstraction=0"},
+                   {"produce-models=1", "produce-unsat-assumptions=1",
+                    "abstraction=0"}});
 }
 
 TEST_CASE("bitwuzla.to_smt_lib size") {

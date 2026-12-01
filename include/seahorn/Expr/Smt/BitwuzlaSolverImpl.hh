@@ -32,7 +32,9 @@ namespace solver {
 /// push() and pop() open and close scopes. pop() restores everything the
 /// scope changed: its assertions, a failed add(), the model guards below.
 /// A pop() with no scope open is an error: the caller's idea of the
-/// assertions is lost, so every check answers UNKNOWN until reset().
+/// assertions is lost, so every check answers UNKNOWN until reset(). So
+/// after a check that throws (it answers ERROR): Bitwuzla may then be in
+/// any state. In both cases to_smt_lib() prints only the reason.
 ///
 /// check_with_assumptions() checks under assumptions, which must be Bool.
 /// One that cannot be encoded, or is not Bool, makes that check UNKNOWN.
@@ -63,12 +65,26 @@ namespace solver {
 /// a child process, killed at the deadline; if the child answers sat or
 /// unsat, the same deterministic check runs here, which then has the model
 /// and the core: about twice the time it took.
+///
+/// Bitwuzla's own options come from --horn-bw-opt (NAME=VALUE; each is
+/// checked by setBitwuzlaOption() when the command line is parsed). They
+/// apply to every instance this solver builds: the first, and those after
+/// reset() and the first check with assumptions. --log=bw.opts prints the
+/// options each solver gives its instances (those set, and those not at
+/// their default), before Bitwuzla derives others from them.
 class bitwuzla_solver_impl : public Solver {
 public:
   using model_ref = typename Solver::model_ref;
 
   /// \p time_limit_ms, if not 0, limits each check, as set_timeout() does.
+  /// Bitwuzla's options are those given with --horn-bw-opt.
   explicit bitwuzla_solver_impl(uint64_t time_limit_ms = 0);
+  /// The same with \p settings (each NAME=VALUE, as for --horn-bw-opt)
+  /// instead of --horn-bw-opt. Throws std::invalid_argument for a setting
+  /// that setBitwuzlaOption() refuses, so it is for callers built with
+  /// exceptions (the unit tests).
+  explicit bitwuzla_solver_impl(const std::vector<std::string> &settings,
+                                uint64_t time_limit_ms = 0);
   ~bitwuzla_solver_impl() override;
 
   SolverKind get_kind() const override { return SolverKind::BITWUZLA; }
@@ -113,6 +129,12 @@ private:
     void start(unsigned ms);
     void stop() { armed = false; }
   };
+  /// Sets PRODUCE_MODELS and then \p settings on m_options. Returns why a
+  /// setting is refused (and stops there), or ""
+  std::string applySettings(const std::vector<std::string> &settings);
+  /// The rest of construction, after applySettings(): the first instance
+  /// and the time limit
+  void start(uint64_t time_limit_ms);
   /// A new Bitwuzla instance with m_options and the deadline
   std::unique_ptr<bitwuzla::Bitwuzla> newInstance();
   /// Runs the check under \p assumptions in a child process, killed at the
@@ -144,6 +166,12 @@ private:
   bool m_cores = false;
 
   bitwuzla::Options m_options;
+  /// the options set by --horn-bw-opt (or the settings), by option
+  std::vector<bool> m_set;
+  /// local search with no step limit: an unsat check ends only at the time
+  /// limit; warned about once, at the first check without one
+  bool m_unbounded_search = false;
+  bool m_warned_unbounded = false;
   // -- declared before everything that holds terms, so destroyed last
   bitwuzla::TermManager m_tm;
   marshal_bitwuzla m_marshal;
@@ -157,7 +185,8 @@ private:
   /// restores it.
   std::string m_unsupported;
   /// why the scopes are lost (a pop() with none open, or Bitwuzla failing
-  /// to push or pop); empty if they are not. Only reset() clears it.
+  /// to push or pop), or why the instance cannot be trusted (a check that
+  /// threw); empty if neither. Only reset() clears it.
   std::string m_lost;
 
   /// the assertions since the last reset, for printing a model, and their
@@ -206,6 +235,23 @@ private:
   /// models hold a weak_ptr to this, so they know when the solver is gone
   std::shared_ptr<bitwuzla_solver_impl *> m_self;
 };
+
+/// Sets one of Bitwuzla's options on \p options from \p setting, which is
+/// NAME=VALUE with the option's long name, as --horn-bw-opt gives it.
+/// Returns why the setting is refused (it names the setting), or "" once it
+/// is set. Refused:
+/// - a NAME that is not a long option name;
+/// - the options the adapter sets itself (models, unsat assumptions and
+///   cores, the time limit), those for interpolants, and those that write
+///   files;
+/// - a SAT solver other than cadical (the others take no terminator, so
+///   no time limit), and a memory limit above 2^44 - 1 MB (Bitwuzla's
+///   conversion to bytes would wrap around);
+/// - a VALUE that is not, for a Boolean option, 0, 1, true or false (in any
+///   case); for a numeric one, a decimal number in the option's range; for
+///   one with modes, one of its modes, compiled into this Bitwuzla.
+std::string setBitwuzlaOption(bitwuzla::Options &options,
+                              const std::string &setting);
 } // namespace solver
 } // namespace seahorn
 #endif

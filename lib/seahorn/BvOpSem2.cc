@@ -36,6 +36,10 @@
 #include "seahorn/Expr/TypeChecker.hh"
 
 #include "BvOpSem2Context.hh"
+#include "seahorn/Expr/Smt/Z3SolverImpl.hh"
+#ifdef WITH_BITWUZLA
+#include "seahorn/Expr/Smt/BitwuzlaSolverImpl.hh"
+#endif
 
 #ifdef HAVE_CLAM
 #include "clam/ClamQueryAPI.hh"
@@ -173,6 +177,20 @@ static llvm::cl::opt<bool> UseIncVacSat(
     llvm::cl::desc(
         "Use incremental solver to check for vacuity and assertions"),
     llvm::cl::init(false));
+
+namespace {
+enum class VacSolverKind { Z3, SMT_Z3, SMT_BITWUZLA };
+}
+static llvm::cl::opt<VacSolverKind> VacuitySolver(
+    "horn-bv2-vacuity-solver",
+    llvm::cl::desc("Solver for the vacuity and assertion checks (used only "
+                   "with --horn-bv2-vacuity-check; default z3)"),
+    llvm::cl::values(
+        clEnumValN(VacSolverKind::Z3, "z3", "Z3 directly, logic QF_ABV"),
+        clEnumValN(VacSolverKind::SMT_Z3, "smt-z3", "Use Z3 interface"),
+        clEnumValN(VacSolverKind::SMT_BITWUZLA, "smt-bw",
+                   "Use Bitwuzla interface")),
+    llvm::cl::init(VacSolverKind::Z3));
 
 static llvm::cl::opt<unsigned>
     MaxSizeGlobalVarInit("horn-bv2-max-gv-init-size",
@@ -2853,6 +2871,22 @@ Bv2OpSemContext::Bv2OpSemContext(Bv2OpSem &sem, SymStore &values,
   m_z3.reset(new EZ3(efac()));
   m_z3_simplifier.reset(new ZSimplifier<EZ3>(*m_z3));
   m_z3_solver.reset(new ZSolver<EZ3>(*m_z3, "QF_ABV"));
+  switch (VacuitySolver) {
+  case VacSolverKind::Z3:
+    break;
+  case VacSolverKind::SMT_Z3:
+    m_solver = std::make_shared<solver::z3_solver_impl>(efac());
+    break;
+  case VacSolverKind::SMT_BITWUZLA:
+#ifdef WITH_BITWUZLA
+    m_solver = std::make_shared<solver::bitwuzla_solver_impl>();
+#else
+    ERR << "No Bitwuzla found for --horn-bv2-vacuity-solver=smt-bw. Compile "
+           "SeaHorn with BITWUZLA_HOME option!";
+    std::exit(1);
+#endif
+    break;
+  }
   auto &params = m_z3_simplifier->params();
   params.set("ctrl_c", true);
   params.set(":rewriter.flat", false);
@@ -2899,7 +2933,8 @@ Bv2OpSemContext::Bv2OpSemContext(SymStore &values, ExprVector &side,
       m_fparams(o.m_fparams), m_ignored(o.m_ignored),
       m_registers(o.m_registers), m_memManager(nullptr), m_alu(nullptr),
       m_parent(&o), zeroE(o.zeroE), oneE(o.oneE), m_z3(o.m_z3),
-      m_z3_simplifier(o.m_z3_simplifier), m_z3_solver(o.m_z3_solver) {
+      m_z3_simplifier(o.m_z3_simplifier), m_z3_solver(o.m_z3_solver),
+      m_solver(o.m_solver) {
   setPathCond(o.getPathCond());
 }
 
@@ -3334,23 +3369,49 @@ Bv2OpSemContext::getGlobalVariableInitValue(const llvm::GlobalVariable &gv) {
 }
 
 void Bv2OpSemContext::resetSolver() {
-  m_z3_solver->reset();
+  if (m_solver)
+    m_solver->reset();
+  else
+    m_z3_solver->reset();
   m_addedToSolver.clear();
 }
 
 void Bv2OpSemContext::addToSolver(const Expr e) {
   if (!m_addedToSolver.count(e)) {
     // if not found, add to solver and keep track
-    m_z3_solver->assertExpr(e);
+    // -- add() may refuse e. The result is not checked: as for mono BMC
+    // -- (SolverBmc.cc), the Bitwuzla adapter then answers unknown until
+    // -- reset (the Z3 adapter never returns false: it throws instead)
+    if (m_solver)
+      m_solver->add(e);
+    else
+      m_z3_solver->assertExpr(e);
     m_addedToSolver.insert(e);
   }
 }
 
 void Bv2OpSemContext::toSmtLib(llvm::raw_ostream &o) {
-  m_z3_solver->toSmtLib(o);
+  if (m_solver)
+    m_solver->to_smt_lib(o);
+  else
+    m_z3_solver->toSmtLib(o);
 }
 
-boost::tribool Bv2OpSemContext::solve() { return m_z3_solver->solve(); }
+boost::tribool Bv2OpSemContext::solve() {
+  if (!m_solver)
+    return m_z3_solver->solve();
+  switch (m_solver->check()) {
+  case solver::SolverResult::SAT:
+    return true;
+  case solver::SolverResult::UNSAT:
+    return false;
+  case solver::SolverResult::UNKNOWN:
+  case solver::SolverResult::ERROR:
+    break;
+  }
+  // -- reported as "failed (unknown)", never as passed
+  return boost::indeterminate;
+}
 
 Expr Bv2OpSemContext::ptrToAddr(Expr p) { return mem().ptrToAddr(p); }
 

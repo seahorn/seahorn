@@ -217,8 +217,16 @@ inline Z3_ast mk_bvop_core(z3::context &ctx, const expr::Operator &op,
     }
     return res;
   }
-  case BvOpKind::BMUL:
-    return Z3_mk_bvmul(ctx, zargs[0], zargs[1]);
+  case BvOpKind::BMUL: {
+    if (arity == 2)
+      return Z3_mk_bvmul(ctx, zargs[0], zargs[1]);
+    Z3_ast res = zargs.back();
+    for (unsigned i = 1, sz = zargs.size(); i < sz; i++) {
+      res = Z3_mk_bvmul(ctx, zargs[sz - 1 - i], res);
+      assert(res && "Creating bvmul failed");
+    }
+    return res;
+  }
   case BvOpKind::BSUB:
     return Z3_mk_bvsub(ctx, zargs[0], zargs[1]);
   case BvOpKind::BSDIV:
@@ -247,8 +255,16 @@ inline Z3_ast mk_bvop_core(z3::context &ctx, const expr::Operator &op,
     return Z3_mk_bvugt(ctx, zargs[0], zargs[1]);
   case BvOpKind::BSGT:
     return Z3_mk_bvsgt(ctx, zargs[0], zargs[1]);
-  case BvOpKind::BXOR:
-    return Z3_mk_bvxor(ctx, zargs[0], zargs[1]);
+  case BvOpKind::BXOR: {
+    if (arity == 2)
+      return Z3_mk_bvxor(ctx, zargs[0], zargs[1]);
+    Z3_ast res = zargs.back();
+    for (unsigned i = 1, sz = zargs.size(); i < sz; i++) {
+      res = Z3_mk_bvxor(ctx, zargs[sz - 1 - i], res);
+      assert(res && "Creating bvxor failed");
+    }
+    return res;
+  }
   case BvOpKind::BNAND:
     return Z3_mk_bvnand(ctx, zargs[0], zargs[1]);
   case BvOpKind::BNOR:

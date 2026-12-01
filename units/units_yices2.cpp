@@ -357,4 +357,31 @@ TEST_CASE("yices2-const-array-store-select.test") {
   errs() << "FINISHED\n";
 }
 
+template <typename Op> static void checkNaryEqFold() {
+  ExprFactory efac;
+  Expr x = bv::bvConst(mkTerm<std::string>("x", efac), 8);
+  Expr y = bv::bvConst(mkTerm<std::string>("y", efac), 8);
+  Expr w = bv::bvConst(mkTerm<std::string>("w", efac), 8);
+  Expr v = bv::bvConst(mkTerm<std::string>("v", efac), 8);
+  Expr nary3 = mk<Op>(x, y, w);
+  Expr fold3 = mk<Op>(mk<Op>(x, y), w);
+  Expr nary4 = mknary<Op>(ExprVector{x, y, w, v});
+  Expr fold4 = mk<Op>(mk<Op>(mk<Op>(x, y), w), v);
+  seahorn::solver::yices_solver_impl yices_solver(efac);
+  seahorn::solver::Solver *ys = &yices_solver;
+  ys->push();
+  CHECK(ys->add(mk<NEQ>(nary3, fold3)));
+  CHECK(ys->check() == seahorn::solver::SolverResult::UNSAT);
+  ys->pop();
+  ys->push();
+  CHECK(ys->add(mk<NEQ>(nary4, fold4)));
+  CHECK(ys->check() == seahorn::solver::SolverResult::UNSAT);
+  ys->pop();
+}
+
+TEST_CASE("yices2.nary_bvmul_bvxor") {
+  checkNaryEqFold<BMUL>();
+  checkNaryEqFold<BXOR>();
+}
+
 #endif

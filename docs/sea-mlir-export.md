@@ -22,6 +22,8 @@ sea-vc prog.mlir --lower --seam --widen-memory=4
 - The profile sets the sub-command (`bpf`) and
   `--horn-sea-mlir-export-only`: `sea` exits after the export with status 0
   if it succeeded and 1 otherwise (no sea-vc run, no `|| true` needed).
+  A failed export exits with status 1 also without the option, and the
+  output file is removed rather than left empty.
 - Per run, on the command line or in the program's own yaml (given after the
   profile; later files and the command line override earlier ones): the
   unroll bound `--bound=N`, the output `--horn-sea-mlir-out=FILE`, and, to
@@ -37,6 +39,12 @@ sea-vc prog.mlir --lower --seam --widen-memory=4
   whose initializer is dropped (no such global, or its initializer is
   written) is a warning, a stale entry, not an error. The error for a
   dropped initializer names the option that allows it.
+- A unique scalar (a single-value global alone in its sea-dsa cell) gets no
+  `shadow.mem.global.init`; LowerGvInitializers stores the initializer of
+  an integer or pointer global at the start of `main` instead. A global
+  whose whole value `main`'s entry block stores before anything may read
+  memory is not reported: its initializer is never read. Other unique
+  scalars (floating point, vectors) get neither and are reported.
 
 ## What the profile contains
 

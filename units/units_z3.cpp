@@ -68,3 +68,40 @@ TEST_CASE("expr.neg") {
   errs() << "after simp: " << *sres << "\n";
   CHECK(res == sres);
 }
+
+// n-ary bvmul/bvxor: z3 simplify flattens (x*y)*w into one n-ary application.
+// Marshalling it back to z3 must keep every operand.
+template <typename Op> static void checkNaryRoundTrip() {
+  ExprFactory efac;
+  EZ3 z3(efac);
+  ZSimplifier<EZ3> zsimp(z3);
+  Expr x = mkBvConst("x", efac, 8);
+  Expr y = mkBvConst("y", efac, 8);
+  Expr w = mkBvConst("w", efac, 8);
+  Expr v = mkBvConst("v", efac, 8);
+
+  // round trip through z3 simplify
+  Expr in = mk<EQ>(mk<Op>(mk<Op>(x, y), w), v);
+  Expr out = zsimp.simplify(in);
+  errs() << "in: " << *in << "\nout: " << *out << "\n";
+  ZSolver<EZ3> s1(z3);
+  s1.assertExpr(mk<NEG>(mk<EQ>(in, out)));
+  CHECK(!s1.solve());
+
+  // an arity-3 node marshalled directly equals the left fold
+  Expr nary = mk<EQ>(mk<Op>(x, y, w), v);
+  Expr fold = mk<EQ>(mk<Op>(mk<Op>(x, y), w), v);
+  ZSolver<EZ3> s2(z3);
+  s2.assertExpr(mk<NEG>(mk<EQ>(nary, fold)));
+  CHECK(!s2.solve());
+
+  // arity 4
+  Expr nary4 = mk<EQ>(mknary<Op>(ExprVector{x, y, w, v}), x);
+  Expr fold4 = mk<EQ>(mk<Op>(mk<Op>(mk<Op>(x, y), w), v), x);
+  ZSolver<EZ3> s3(z3);
+  s3.assertExpr(mk<NEG>(mk<EQ>(nary4, fold4)));
+  CHECK(!s3.solve());
+}
+
+TEST_CASE("expr.nary_bvmul_roundtrip") { checkNaryRoundTrip<BMUL>(); }
+TEST_CASE("expr.nary_bvxor_roundtrip") { checkNaryRoundTrip<BXOR>(); }

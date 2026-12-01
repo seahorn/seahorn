@@ -25,8 +25,10 @@ static void report_fatal_error(std::string const &s) {
 }
 
 static term_t encode_term_fail(Expr e, const char *error_msg) {
+  std::string yerr;
   if (!error_msg) {
-    error_msg = yices::error_string().c_str();
+    yerr = yices::error_string();
+    error_msg = yerr.c_str();
   }
   std::string str;
   raw_string_ostream str_os(str);
@@ -410,7 +412,8 @@ term_t marshal_yices::encode_term(Expr e, ycache_t &cache) {
   } else if (isOpX<AND>(e) || isOpX<OR>(e) || isOpX<ITE>(e) || isOpX<XOR>(e) ||
              isOpX<PLUS>(e) || isOpX<MINUS>(e) || isOpX<MULT>(e) ||
              isOpX<STORE>(e) || isOpX<BOR>(e) || isOpX<BCONCAT>(e) ||
-             isOpX<BAND>(e) || isOpX<BADD>(e)) {
+             isOpX<BAND>(e) || isOpX<BADD>(e) || isOpX<BMUL>(e) ||
+             isOpX<BXOR>(e)) {
 
     std::vector<term_t> args;
     for (auto it = e->args_begin(), end = e->args_end(); it != end; ++it) {
@@ -441,6 +444,10 @@ term_t marshal_yices::encode_term(Expr e, ycache_t &cache) {
       res = yices_bvand(args.size(), &args[0]);
     else if (isOp<BCONCAT>(e))
       res = yices_bvconcat(args.size(), &args[0]);
+    else if (isOp<BMUL>(e))
+      res = yices_bvproduct(args.size(), &args[0]);
+    else if (isOp<BXOR>(e))
+      res = yices_bvxor(args.size(), &args[0]);
     else if (isOp<BADD>(e)) {
       assert(e->arity() > 2);
       res = args.back();

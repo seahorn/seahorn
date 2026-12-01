@@ -24,7 +24,10 @@
 ///   without a shadow.mem.global.init) is an error, or,
 ///   with --horn-sea-mlir-allow-uninit-globals (every global) or
 ///   --horn-sea-mlir-allow-uninit-global=NAME (that global), a warning and
-///   the global starts uninitialized;
+///   the global starts uninitialized; neither when main's entry block
+///   stores the global's whole value before anything may read memory (a
+///   unique scalar, whose initializer LowerGvInitializers stores in code):
+///   the initializer is never read;
 /// - calls to external functions without a shadow-memory definition are
 ///   no-ops returning a nondet value (as BvOpSem2), with a warning per
 ///   callee;
@@ -138,7 +141,8 @@ static cl::opt<std::string>
 static cl::opt<bool> SeaMlirExportOnly(
     "horn-sea-mlir-export-only",
     cl::desc("sea-mlir engine: export and exit without running sea-vc; the "
-             "exit status is 0 if the export succeeded, 1 otherwise"),
+             "exit status is 0 if the export succeeded, 1 otherwise (a "
+             "failed export exits with status 1 also without this option)"),
     cl::init(false));
 
 static cl::opt<bool> SeaMlirAllowUninitGlobals(
@@ -267,6 +271,10 @@ private:
   /// --horn-sea-mlir-allow-uninit-global=<its name> (then a warning); once
   /// per global.
   void droppedInit(const GlobalVariable &gv, const Twine &why) {
+    // the code writes gv's whole value before anything reads memory: the
+    // initializer is never read, nothing is lost
+    if (initByCode.count(&gv))
+      return;
     std::string msg =
         ("the initializer of global " + gv.getName() + " is dropped (" + why +
          "): the global would start uninitialized")
@@ -346,6 +354,9 @@ private:
   // -- memory
   void findMemValues();
   bool isMem(const Value *v) const { return memValues.count(v); }
+
+  // -- globals whose initial value the code establishes
+  void findInitStores();
 
   // -- {iN, i1} results of *.with.overflow intrinsics: pairs of names
   void findPairValues();
@@ -456,6 +467,10 @@ private:
   DenseSet<const GlobalVariable *> initializedGlobals;
   /// Globals whose initializer exportGlobalInit could not write.
   DenseSet<const GlobalVariable *> initFailed;
+  /// Globals whose whole value the entry block stores before any
+  /// instruction that may read memory (findInitStores): their initializer
+  /// is never read, so a missing or unwritable one is not dropped.
+  DenseSet<const GlobalVariable *> initByCode;
   /// The {iN, i1} values kept as two names, the value and the overflow bit
   /// (findPairValues): the results of *.with.overflow intrinsics and the
   /// phis, selects, freezes and insertvalues that carry them.
@@ -2028,6 +2043,14 @@ void Exporter::exportCall(const CallBase &CB) {
     os << "  sea.assume " << cond << l << "\n";
     return;
   }
+  // Under -DVACCHECK seahorn.h's sassert(X) emits __VERIFIER_assert(X) plus
+  // a branch to __VERIFIER_error when X is false; that branch is exported
+  // as sea.assert. BvOpSem2 adds nothing to the VC for verifier.assert
+  // either (it only drives the vacuity side queries of
+  // --horn-bv2-vacuity-check). A bare __VERIFIER_assert with no error
+  // branch is therefore not a property, as in SeaHorn.
+  if (name == "verifier.assert" || name == "verifier.assert.not")
+    return;
   if (name == "sea_printf")
     return exportPrintf(CB, l);
   if (name == "sea_memdump")
@@ -3085,9 +3108,34 @@ bool Exporter::isShadowCall(const Instruction &I) {
   return fn && fn->getName().starts_with("shadow.mem.");
 }
 
+/// The shadow memory gives a unique scalar (a single-value global alone in
+/// its sea-dsa cell) no shadow.mem.global.init: LowerGvInitializers stores
+/// its initializer at the start of main instead (integers and pointers
+/// only). Such a global is initialized by code when the entry block stores
+/// its whole value before any instruction other than the shadow memory's
+/// that may read memory: nothing can read the initializer, whatever the
+/// stored value. Any other global without a shadow.mem.global.init still
+/// has its initializer dropped (droppedInit).
+void Exporter::findInitStores() {
+  for (const Instruction &I : F.getEntryBlock()) {
+    if (auto *st = dyn_cast<StoreInst>(&I)) {
+      auto *gv = dyn_cast<GlobalVariable>(
+          st->getPointerOperand()->stripPointerCasts());
+      if (gv && gv->hasInitializer() &&
+          DL.getTypeStoreSize(st->getValueOperand()->getType()) >=
+              DL.getTypeAllocSize(gv->getValueType()))
+        initByCode.insert(gv);
+      continue;
+    }
+    if (I.mayReadFromMemory() && !isShadowCall(I))
+      return;
+  }
+}
+
 bool Exporter::run() {
   findMemValues();
   findPairValues();
+  findInitStores();
   unsigned rets = 0;
   for (const BasicBlock &BB : F)
     rets += isa<ReturnInst>(BB.getTerminator());
@@ -3146,10 +3194,11 @@ bool exportSeaMlir(const Function &F, raw_ostream &out, SeaMlirSites &sites,
   return Exporter(F, out, sites, llvmLinks, mlirPath).run();
 }
 
-/// --horn-sea-mlir-export-only: ends the process after the export, with
-/// status 0 if it succeeded and 1 otherwise (a harness can test the status;
-/// without the option a failed export only prints errors).
-static void exportOnlyExit(bool ok, StringRef path) {
+/// Ends the process after the export: with status 1 if it failed (with or
+/// without --horn-sea-mlir-export-only), and with status 0 after a
+/// successful export with --horn-sea-mlir-export-only. A harness can test
+/// the status.
+[[noreturn]] static void exportExit(bool ok, StringRef path) {
   if (ok)
     outs() << "sea-mlir-export: wrote " << path << "\n";
   else
@@ -3180,11 +3229,11 @@ PreservedAnalyses SeaMlirPrepPass::run(Module &M, ModuleAnalysisManager &) {
 }
 
 PreservedAnalyses SeaMlirEnginePass::run(Module &M, ModuleAnalysisManager &) {
-  auto fail = [](const Twine &msg) {
+  // a failed export ends the process with status 1: the pipeline must not
+  // go on (and `sea` exit 0) as if a program had been written
+  auto fail = [](const Twine &msg) -> PreservedAnalyses {
     ERR << "sea-mlir engine: " << msg;
-    if (SeaMlirExportOnly)
-      exportOnlyExit(false, "");
-    return PreservedAnalyses::all();
+    exportExit(false, "");
   };
   // The front end may decide every assertion before the export: it removes
   // main, or leaves a main that cannot reach seahorn.fail (no call to it,
@@ -3237,8 +3286,12 @@ PreservedAnalyses SeaMlirEnginePass::run(Module &M, ModuleAnalysisManager &) {
            << "  sea.assert %v0\n"
            << "  sea.halt\n"
            << "}\n";
-    else if (!exportSeaMlir(*main, file, sites, !SeaMlirLlOut.empty(), path))
+    else if (!exportSeaMlir(*main, file, sites, !SeaMlirLlOut.empty(), path)) {
+      // nothing was written: do not leave an empty file behind
+      file.close();
+      sys::fs::remove(path);
       return fail("export failed");
+    }
   }
   // --horn-sea-mlir-ll-out: the module the links refer to, as exported
   if (!SeaMlirLlOut.empty()) {
@@ -3249,7 +3302,7 @@ PreservedAnalyses SeaMlirEnginePass::run(Module &M, ModuleAnalysisManager &) {
     M.print(ll, nullptr);
   }
   if (SeaMlirExportOnly)
-    exportOnlyExit(true, path);
+    exportExit(true, path);
   if (!m_solve)
     return PreservedAnalyses::all();
 

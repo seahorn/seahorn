@@ -10,6 +10,7 @@
 
 #include "seahorn/Expr/ExprLlvm.hh"
 #include "seahorn/Expr/Smt/EZ3.hh"
+#include "seahorn/Expr/Smt/Solver.hh"
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-value"
@@ -165,6 +166,10 @@ private:
   std::shared_ptr<EZ3> m_z3;
   std::shared_ptr<ZSimplifier<EZ3>> m_z3_simplifier;
   std::shared_ptr<ZSolver<EZ3>> m_z3_solver;
+  /// \brief the solver of the vacuity and assertion checks when
+  /// --horn-bv2-vacuity-solver picks a generic one (smt-z3, smt-bw);
+  /// null for the default, z3, which uses m_z3_solver
+  std::shared_ptr<solver::Solver> m_solver;
 
   bool m_shouldSimplify = false;       // simplify memory exprs
   bool m_shouldSimplifyNonMem = false; // simplify non-mem exprs

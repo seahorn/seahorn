@@ -18,7 +18,7 @@ namespace seahorn {
 namespace solver {
 
 /** Kind of solver **/
-enum class SolverKind { Z3 , YICES2};
+enum class SolverKind { Z3, YICES2, BITWUZLA };
 
 /** Result of the check */
 enum class SolverResult {
@@ -71,7 +71,12 @@ public:
 
   /** Write asserted formulas to SMT-LIB format **/
   virtual void to_smt_lib(llvm::raw_ostream& o) = 0;
-    
+
+  /** Limit each later check to \p ms milliseconds of wall-clock time (0:
+      no limit), as closely as the solver can stop. A check that runs out
+      answers UNKNOWN. Returns false if this solver cannot limit its checks
+      (then nothing changes). **/
+  virtual bool set_timeout(unsigned ms) { return false; }
 };
 }
 }

@@ -1060,8 +1060,9 @@ struct EngineConfig {
 };
 
 /// The configurations the fuzzers run under, besides the default. A to D
-/// also run in SeaHorn (scratch/run_options.sh); with abstraction from 3
-/// bits on, the fuzzers' small widths get abstracted too
+/// also run in SeaHorn (scratch/run_options.sh), and G and H as P and Q
+/// (scratch/run_localsearch.sh); with abstraction from 3 bits on, the
+/// fuzzers' small widths get abstracted too
 const std::vector<EngineConfig> &engineConfigs() {
   static const std::vector<EngineConfig> configs = {
       {"A", {"bv-solver=preprop"}, true},
@@ -1087,6 +1088,11 @@ const std::vector<EngineConfig> &engineConfigs() {
         "abstraction-initial-lemmas=1", "abstraction-assert-refs=1",
         "nthreads=2"},
        true},
+      // -- local search alone, with the budget the adapter gives it (plan 3.2)
+      {"G", {"bv-solver=prop"}, false},
+      // -- local search gives up after at most one move, so bit-blasting
+      // -- nearly always decides: preprop's fallback
+      {"H", {"bv-solver=preprop", "prop-nprops=1", "prop-nupdates=1"}, true},
   };
   return configs;
 }
@@ -5730,10 +5736,13 @@ TEST_CASE("bitwuzla.local search with no limit") {
     CHECK(second.find("local search") == std::string::npos);
     return first.find("local search has no step limit") != std::string::npos;
   };
-  CHECK(warns({"bv-solver=prop"}, 0));
+  CHECK(warns({"bv-solver=prop", "prop-nprops=0", "prop-nupdates=0"}, 0));
   CHECK(warns({"bv-solver=preprop", "prop-nprops=0", "prop-nupdates=0"}, 0));
-  CHECK(warns({"bv-solver=prop", "prop-nprops=0"}, 0));
-  // -- a limit of either kind, preprop's own limits, or no local search
+  // -- a limit of either kind, preprop's own limits, the budget local search
+  // -- alone gets for each limit not set (plan 3.2), or no local search
+  CHECK_FALSE(warns({"bv-solver=prop"}, 0));
+  CHECK_FALSE(warns({"bv-solver=prop", "prop-nprops=0"}, 0));
+  CHECK_FALSE(warns({"bv-solver=prop", "prop-nupdates=0"}, 0));
   CHECK_FALSE(warns({"bv-solver=prop"}, 60000));
   CHECK_FALSE(warns({"bv-solver=prop", "prop-nprops=100000"}, 0));
   CHECK_FALSE(warns({"bv-solver=prop", "prop-nupdates=100000"}, 0));
@@ -5741,6 +5750,97 @@ TEST_CASE("bitwuzla.local search with no limit") {
   CHECK_FALSE(warns({"bv-solver=preprop", "prop-nprops=0"}, 0));
   CHECK_FALSE(warns({"bv-solver=prop", "bv-solver=bitblast"}, 0));
   CHECK_FALSE(warns({}, 0));
+}
+
+TEST_CASE("bitwuzla.local search alone gets a budget") {
+  // -- the option's help says so (the budget, per limit, even with a time
+  // -- limit; how to lift it)
+  auto &registered = llvm::cl::getRegisteredOptions();
+  REQUIRE(registered.count("horn-bw-opt"));
+  const std::string help = registered["horn-bw-opt"]->HelpStr.str();
+  CAPTURE(help);
+  CHECK(help.find("Local search alone (bv-solver=prop) gets preprop's budget "
+                  "for each of prop-nprops and prop-nupdates not set, even "
+                  "with a time limit; set both to 0 for no step limit") !=
+        std::string::npos);
+  // -- plan 3.2: bv-solver=prop with neither prop-nprops nor prop-nupdates
+  // -- set gets the budget preprop gives its local search, so with no time
+  // -- limit an unsat check that local search cannot decide answers unknown
+  // -- instead of never ending: on the first instance, on the one reset()
+  // -- builds, and on the one the first check with assumptions builds. Each
+  // -- check runs first in a child killed after 20 s (hung)
+  Env env;
+  const ExprVector prime = factoring(env, 65521);
+  auto addAll = [](Solver &s, const ExprVector &es) {
+    for (Expr e : es)
+      CHECK(s.add(e));
+  };
+  bitwuzla_solver_impl b({"bv-solver=prop"});
+  Solver &s = b;
+  // -- \p f answers unknown, in time, without the no-limit warning
+  auto unknownInTime = [&](const std::function<SolverResult()> &f) {
+    long ms;
+    bool hung = true;
+    SolverResult r = SolverResult::SAT;
+    std::string err = stderrOf([&] { r = timed(f, ms, hung); });
+    CHECK_FALSE(hung);
+    CHECK(err.find("no step limit") == std::string::npos);
+    return r == SolverResult::UNKNOWN;
+  };
+  addAll(s, prime);
+  CHECK(unknownInTime([&] { return s.check(); }));
+  s.reset();
+  addAll(s, prime);
+  CHECK(unknownInTime([&] { return s.check(); }));
+  s.reset();
+  addAll(s, ExprVector(prime.begin() + 1, prime.end()));
+  CHECK(unknownInTime(
+      [&] { return s.check_with_assumptions(lits({prime[0]})); }));
+  // -- a time limit does not lift the budget: the check ends long before it,
+  // -- on the instance built before the limit was set and on those built
+  // -- after it (by reset() and by the first check with assumptions; a
+  // -- planted bug that lifted it only for these survived the first version)
+  long ms = -1;
+  bool hung = true;
+  auto fast = [&](const std::function<SolverResult()> &f) {
+    SolverResult r = timed(f, ms, hung);
+    CHECK_FALSE(hung);
+    CAPTURE(ms);
+    CHECK(ms < 10000);
+    return r == SolverResult::UNKNOWN;
+  };
+  s.reset();
+  CHECK(s.set_timeout(60000));
+  addAll(s, prime);
+  CHECK(fast([&] { return s.check(); }));
+  s.reset();
+  addAll(s, prime);
+  CHECK(fast([&] { return s.check(); }));
+  s.reset();
+  addAll(s, ExprVector(prime.begin() + 1, prime.end()));
+  CHECK(fast([&] { return s.check_with_assumptions(lits({prime[0]})); }));
+  CHECK(s.set_timeout(0));
+  // -- with both limits 0 it runs to the time limit
+  {
+    bitwuzla_solver_impl u(
+        {"bv-solver=prop", "prop-nprops=0", "prop-nupdates=0"});
+    Solver &t = u;
+    CHECK(t.set_timeout(2000));
+    addAll(t, prime);
+    CHECK(timed([&] { return t.check(); }, ms, hung) == SolverResult::UNKNOWN);
+    CHECK_FALSE(hung);
+    CAPTURE(ms);
+    CHECK(ms >= 1900);
+  }
+  // -- a bug is still found: the composite has factors
+  s.reset();
+  addAll(s, factoring(env, 391));
+  REQUIRE(s.check() == SolverResult::SAT);
+  auto m = s.get_model();
+  Expr x = m->eval(env.bvc("X", 16), true), y = m->eval(env.bvc("Y", 16), true);
+  REQUIRE(bv::is_bvnum(x));
+  REQUIRE(bv::is_bvnum(y));
+  CHECK(bv::toMpz(x) * bv::toMpz(y) == expr::mpz_class(391ul));
 }
 
 TEST_CASE("bitwuzla.--log=bw.opts") {
@@ -5783,6 +5883,33 @@ TEST_CASE("bitwuzla.--log=bw.opts") {
                                   "bv-solver=preprop"});
         }) == Sets{{"produce-models=1", "preprocess=0", "pp-embedded=1",
                     "seed=8", "rewrite-level=2", "bv-solver=preprop"}});
+  // -- plan 3.2: local search alone gets preprop's value for each limit not
+  // -- set; a limit that is set (0 too) stays; preprop's own budget is
+  // -- Bitwuzla's, set inside the instance
+  using Settings = std::vector<std::string>;
+  auto loggedFor = [&](const Settings &settings) {
+    return logged([&] { bitwuzla_solver_impl b(settings); });
+  };
+  const std::set<std::string> budget = {"produce-models=1", "bv-solver=prop",
+                                        "prop-nprops=10000",
+                                        "prop-nupdates=2000000"};
+  CHECK(loggedFor({"bv-solver=prop"}) == Sets{budget});
+  CHECK(loggedFor({"bv-solver=bitblast", "bv-solver=prop"}) == Sets{budget});
+  CHECK(loggedFor({"bv-solver=prop", "prop-nprops=500"}) ==
+        Sets{{"produce-models=1", "bv-solver=prop", "prop-nprops=500",
+              "prop-nupdates=2000000"}});
+  CHECK(loggedFor({"bv-solver=prop", "prop-nupdates=7"}) ==
+        Sets{{"produce-models=1", "bv-solver=prop", "prop-nprops=10000",
+              "prop-nupdates=7"}});
+  CHECK(loggedFor({"bv-solver=prop", "prop-nprops=0", "prop-nupdates=0"}) ==
+        Sets{{"produce-models=1", "bv-solver=prop", "prop-nprops=0",
+              "prop-nupdates=0"}});
+  CHECK(loggedFor({"bv-solver=preprop"}) ==
+        Sets{{"produce-models=1", "bv-solver=preprop"}});
+  CHECK(loggedFor({"bv-solver=prop", "bv-solver=bitblast"}) ==
+        Sets{{"produce-models=1", "bv-solver=bitblast"}});
+  CHECK(loggedFor({"prop-nprops=10000"}) ==
+        Sets{{"produce-models=1", "prop-nprops=10000"}});
   // -- again when the first check with assumptions turns cores on; not
   // -- after reset()
   Env env;

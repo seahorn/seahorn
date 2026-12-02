@@ -69,9 +69,13 @@ namespace solver {
 /// Bitwuzla's own options come from --horn-bw-opt (NAME=VALUE; each is
 /// checked by setBitwuzlaOption() when the command line is parsed). They
 /// apply to every instance this solver builds: the first, and those after
-/// reset() and the first check with assumptions. --log=bw.opts prints the
-/// options each solver gives its instances (those set, and those not at
-/// their default), before Bitwuzla derives others from them.
+/// reset() and the first check with assumptions. Local search alone
+/// (bv-solver=prop) gets, for each of prop-nprops and prop-nupdates not set,
+/// the value preprop's local search gets (10000 and 2000000), so a check it
+/// cannot decide is unknown instead of never ending. A time limit does not
+/// lift this budget; to search until the time limit, set both to 0.
+/// --log=bw.opts prints the options each solver gives its instances (those set,
+/// and those not at their default), before Bitwuzla derives others from them.
 class bitwuzla_solver_impl : public Solver {
 public:
   using model_ref = typename Solver::model_ref;

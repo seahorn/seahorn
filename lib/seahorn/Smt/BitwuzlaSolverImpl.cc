@@ -75,7 +75,10 @@ static llvm::cl::list<std::string, bool, BwOptParser> BwOpts(
     "horn-bw-opt",
     llvm::cl::desc("Set one of Bitwuzla's options for every Bitwuzla solver: "
                    "NAME=VALUE with the option's long name, e.g. "
-                   "bv-solver=preprop (repeatable)"),
+                   "bv-solver=preprop (repeatable). Local search alone "
+                   "(bv-solver=prop) gets preprop's budget for each of "
+                   "prop-nprops and prop-nupdates not set, even with a time "
+                   "limit; set both to 0 for no step limit"),
     llvm::cl::value_desc("name=value"), llvm::cl::ZeroOrMore);
 
 namespace seahorn {
@@ -351,9 +354,22 @@ bitwuzla_solver_impl::applySettings(const std::vector<std::string> &settings) {
     m_set[static_cast<size_t>(
         m_options.option(s.substr(0, s.find('=')).c_str()))] = true;
   }
-  // -- local search proves nothing unsat: it stops at a step limit or at
+  // -- local search alone (bv-solver=prop) has no step limit by default, so
+  // -- with no time limit (SeaHorn's default) a check it cannot decide would
+  // -- never end. Each limit not set gets the value preprop gives its local
+  // -- search (option.cpp:852-864), so a check that uses the budget up is
+  // -- unknown. A time limit does not lift it: every instance gets the same
+  // -- options, and the first is built before SeaHorn sets the limit
+  if (m_options.get_mode(Option::BV_SOLVER) == "prop") {
+    if (!m_set[static_cast<size_t>(Option::PROP_NPROPS)])
+      m_options.set(Option::PROP_NPROPS, uint64_t{10000});
+    if (!m_set[static_cast<size_t>(Option::PROP_NUPDATES)])
+      m_options.set(Option::PROP_NUPDATES, uint64_t{2000000});
+  }
+  // -- local search proves unsat only when an assertion's known bits make
+  // -- it false (ls.cpp:715-721); otherwise it stops at a step limit or at
   // -- the terminator (bv_prop_solver.cpp:100-107). preprop gets limits of
-  // -- its own unless they are set (option.cpp:851-862)
+  // -- its own unless they are set (option.cpp:852-864)
   const std::string &bv = m_options.get_mode(Option::BV_SOLVER);
   auto limit = [&](Option o) -> uint64_t {
     return bv == "preprop" && !m_set[static_cast<size_t>(o)] ? 1

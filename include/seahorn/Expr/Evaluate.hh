@@ -384,7 +384,7 @@ public:
   T getValue(Expr exp) { return m_cache.at(exp).num; }
 };
 
-template <typename T> class EV : public std::unary_function<Expr, VisitAction> {
+template <typename T> class EV {
   std::shared_ptr<EVR<T>> m_rw;
 
 public:

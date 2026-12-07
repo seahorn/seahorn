@@ -349,7 +349,7 @@ inline Expr reapp(Expr fapp, Expr fdecl) {
 
 namespace bind {
 /// returns true if an expression is a constant
-class IsConst : public std::unary_function<Expr, bool> {
+class IsConst {
 public:
   bool operator()(Expr e) {
     if (isOpX<VARIANT>(e))
@@ -360,7 +360,7 @@ public:
   }
 };
 
-class IsConstDecl : public std::unary_function<Expr, bool> {
+class IsConstDecl {
 public:
   bool operator()(Expr e) {
     // A const decl is a nullary function declaration

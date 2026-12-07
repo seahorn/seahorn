@@ -19,7 +19,7 @@ namespace seahorn
   {
     typedef std::pair<expr::Expr, expr::Expr> EEPair; // fdecl -> fdecl
 
-    struct MkOutEdgePair : public std::unary_function<expr::Expr, EEPair>
+    struct MkOutEdgePair
     {
       expr::Expr src; 
       MkOutEdgePair () : src (NULL) {}
@@ -34,7 +34,7 @@ namespace seahorn
       }
     };
 
-    struct MkInEdgePair : public std::unary_function<expr::Expr,EEPair>
+    struct MkInEdgePair
     {
       expr::Expr dst;
     

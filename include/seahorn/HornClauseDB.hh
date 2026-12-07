@@ -92,7 +92,7 @@ class HornClauseDB {
 public:
   typedef std::vector<HornRule> RuleVector;
   typedef boost::container::flat_set<Expr> expr_set_type;
-  struct IsRelation : public std::unary_function<Expr, bool> {
+  struct IsRelation {
     const HornClauseDB &m_db;
     IsRelation(const HornClauseDB &db) : m_db(db) {}
 
@@ -308,7 +308,7 @@ public:
  */
 Expr extractTransitionRelation(HornRule r, HornClauseDB &db);
 
-struct IsPredApp : public std::unary_function<Expr, bool> {
+struct IsPredApp {
   HornClauseDB &m_db;
   IsPredApp(HornClauseDB &db) : m_db(db) {}
 
@@ -317,17 +317,17 @@ struct IsPredApp : public std::unary_function<Expr, bool> {
   }
 };
 
-struct IsBVar : public std::unary_function<Expr, bool> {
+struct IsBVar {
   IsBVar() {}
   bool operator()(Expr e) { return bind::isBVar(e); }
 };
 
-struct IsInteger : public std::unary_function<Expr, bool> {
+struct IsInteger {
   IsInteger() {}
   bool operator()(Expr e) { return bind::isIntConst(e); }
 };
 
-struct IsBoolean : public std::unary_function<Expr, bool> {
+struct IsBoolean {
   IsBoolean() {}
   bool operator()(Expr e) { return bind::isBoolConst(e); }
 };

@@ -250,7 +250,7 @@ static Expr evalCondDsa(Expr cond) {
 }
 
 // dsa-based ite simplifier
-class IteTopDownVisitor : public std::unary_function<Expr, VisitAction> {
+class IteTopDownVisitor {
 
 
 public:
@@ -638,7 +638,7 @@ static Expr mkIteCoreBody(Expr ite, FMapExprsInfo &fmei) {
   return res;
 }
 
-class FMRewritter : public std::unary_function<Expr, Expr> {
+class FMRewritter {
   ExprMap &m_fmv;
 
 public:
@@ -653,7 +653,7 @@ public:
 };
 
 // -- inlines values in a definition bottom-up (resolving get operations)
-class FMVisitor : public std::unary_function<Expr, VisitAction> {
+class FMVisitor {
   std::shared_ptr<FMRewritter> m_rw;
 
 public:

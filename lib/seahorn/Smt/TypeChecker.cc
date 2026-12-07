@@ -127,7 +127,7 @@ public:
 };
 
 //==-- Adapts visitor for pre- and post- traversal --==/
-class TCV : public std::unary_function<Expr, VisitAction> {
+class TCV {
   std::shared_ptr<TCVR> m_rw;
 
 public:

@@ -137,8 +137,7 @@ extern InterMemFMStats g_imfm_stats;
 namespace seahorn {
 char HornifyModule::ID = 0;
 
-struct FunctionNameMatcher
-    : public std::unary_function<const Function &, bool> {
+struct FunctionNameMatcher {
   std::optional<llvm::Regex> m_re;
   FunctionNameMatcher(std::string s) {
     if (s != "") {

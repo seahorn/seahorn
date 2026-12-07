@@ -20,9 +20,7 @@ template <typename T> struct llvm_null_trait<T *> {
 };
 
 template <typename G>
-struct MkOutEdge : public std::unary_function<
-                       typename boost::graph_traits<G>::vertex_descriptor,
-                       typename boost::graph_traits<G>::edge_descriptor> {
+struct MkOutEdge {
   typedef typename boost::graph_traits<G>::vertex_descriptor Node;
   typedef typename boost::graph_traits<G>::edge_descriptor Edge;
 
@@ -35,9 +33,7 @@ struct MkOutEdge : public std::unary_function<
 };
 
 template <typename G>
-struct MkInEdge : public std::unary_function<
-                      typename boost::graph_traits<G>::vertex_descriptor,
-                      typename boost::graph_traits<G>::edge_descriptor> {
+struct MkInEdge {
   typedef typename boost::graph_traits<G>::vertex_descriptor Node;
   typedef typename boost::graph_traits<G>::edge_descriptor Edge;
 

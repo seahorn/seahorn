@@ -39,14 +39,14 @@
 #include <fstream>
 
 namespace z3 {
-struct ast_ptr_hash : public std::unary_function<ast, std::size_t> {
+struct ast_ptr_hash {
   std::size_t operator()(const ast &ast) const {
     std::hash<Z3_ast> hasher;
     return hasher(static_cast<Z3_ast>(ast));
   }
 };
 
-struct ast_ptr_equal_to : public std::binary_function<ast, ast, bool> {
+struct ast_ptr_equal_to {
   bool operator()(const ast &a1, const ast &a2) const {
     return static_cast<Z3_ast>(a1) == static_cast<Z3_ast>(a2);
   }
@@ -322,7 +322,7 @@ public:
   friend std::string z3_to_smtlib<this_type>(this_type &z3, Expr e);
 };
 
-template <typename Z> class ZModel : public std::unary_function<Expr, Expr> {
+template <typename Z> class ZModel {
 private:
   typedef ZModel<Z> this_type;
 

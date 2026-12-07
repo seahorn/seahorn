@@ -382,7 +382,7 @@ template <typename Range> struct AbsCst {
 };
 
 template <typename Abs>
-struct ABSCST : public std::unary_function<Expr, VisitAction> {
+struct ABSCST {
   Abs &m_a;
   unsigned m_offset;
 
@@ -468,7 +468,7 @@ template <typename Range> struct SubBnd {
 };
 
 template <typename Sub>
-struct SUBBND : public std::unary_function<Expr, VisitAction> {
+struct SUBBND {
   Sub &m_a;
   unsigned m_offset;
 

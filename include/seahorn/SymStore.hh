@@ -21,7 +21,7 @@ class SymStore;
 namespace detail {
 using namespace expr;
 
-struct SymStoreEvalVisitor : public std::unary_function<Expr, VisitAction> {
+struct SymStoreEvalVisitor {
   SymStore &m_store;
 
   SymStoreEvalVisitor(SymStore &s) : m_store(s) {}
@@ -37,7 +37,7 @@ struct scoped_track_use {
 };
 } // namespace detail
 
-class SymStore : public std::unary_function<Expr, Expr> {
+class SymStore {
   friend struct detail::scoped_track_use;
 
 public:

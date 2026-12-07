@@ -345,7 +345,7 @@ private:
     }
   }
 
-  struct getHead : public std::unary_function<wto_component_t, vertex_t> {
+  struct getHead {
     getHead() {}
     vertex_t operator()(const wto_component_t &c) const { return c.head(); }
   };

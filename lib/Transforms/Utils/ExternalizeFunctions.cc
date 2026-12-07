@@ -43,7 +43,7 @@ namespace seahorn {
 class ExternalizeFunctions : public ModulePass {
 
 #ifdef EXTERN_FUNCTIONS_USE_REGEX
-  struct MatchRegex : public std::unary_function<Function *, bool> {
+  struct MatchRegex {
     std::optional<llvm::Regex> m_re;
     MatchRegex(std::string s) {
       if (s != "") {

@@ -381,8 +381,7 @@ template <typename Range> struct AbsCst {
   DagVisit<ABSCST<this_type>> &cachedVisitor(unsigned offset);
 };
 
-template <typename Abs>
-struct ABSCST {
+template <typename Abs> struct ABSCST {
   Abs &m_a;
   unsigned m_offset;
 
@@ -467,8 +466,7 @@ template <typename Range> struct SubBnd {
   }
 };
 
-template <typename Sub>
-struct SUBBND {
+template <typename Sub> struct SUBBND {
   Sub &m_a;
   unsigned m_offset;
 

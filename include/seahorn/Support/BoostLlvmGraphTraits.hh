@@ -19,8 +19,7 @@ template <typename T> struct llvm_null_trait<T *> {
   static inline T *null_value() { return NULL; }
 };
 
-template <typename G>
-struct MkOutEdge {
+template <typename G> struct MkOutEdge {
   typedef typename boost::graph_traits<G>::vertex_descriptor Node;
   typedef typename boost::graph_traits<G>::edge_descriptor Edge;
 
@@ -32,8 +31,7 @@ struct MkOutEdge {
   Edge operator()(Node &dst) const { return Edge(m_src, dst); }
 };
 
-template <typename G>
-struct MkInEdge {
+template <typename G> struct MkInEdge {
   typedef typename boost::graph_traits<G>::vertex_descriptor Node;
   typedef typename boost::graph_traits<G>::edge_descriptor Edge;
 

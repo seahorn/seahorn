@@ -156,8 +156,7 @@ struct TrivialSimplifier {
 
 namespace {
 
-template <typename M>
-struct RVSIMP {
+template <typename M> struct RVSIMP {
   typedef typename M::const_iterator const_iterator;
 
   const M &map;

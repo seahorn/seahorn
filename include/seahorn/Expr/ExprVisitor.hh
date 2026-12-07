@@ -239,8 +239,7 @@ inline void clearDagVisitCache(DagVisitCache &cache) {
   cache.clear();
 }
 
-template <typename ExprVisitor>
-struct DagVisit {
+template <typename ExprVisitor> struct DagVisit {
   ExprVisitor &m_v;
   DagVisitCache m_cache;
 
@@ -307,8 +306,7 @@ template <typename ExprVisitor> Expr treeVisit(ExprVisitor &v, Expr expr) {
 // useful visitors
 namespace expr {
 namespace {
-template <typename T>
-struct RW {
+template <typename T> struct RW {
   std::shared_ptr<T> _r;
 
   typedef RW<T> this_type;
@@ -330,8 +328,7 @@ template <typename T> Expr rewrite(std::shared_ptr<T> r, Expr e) {
 
 namespace {
 
-template <typename F, typename OutputIterator>
-struct FV {
+template <typename F, typename OutputIterator> struct FV {
   F filter;
 
   OutputIterator out;
@@ -397,8 +394,7 @@ template <typename F> struct fn_map {
   const_iterator end() const { return end_iterator; }
 };
 
-template <typename M>
-struct RV {
+template <typename M> struct RV {
   typedef typename M::const_iterator const_iterator;
 
   const M &map;

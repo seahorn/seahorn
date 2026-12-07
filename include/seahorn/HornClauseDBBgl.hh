@@ -19,8 +19,7 @@ namespace seahorn
   {
     typedef std::pair<expr::Expr, expr::Expr> EEPair; // fdecl -> fdecl
 
-    struct MkOutEdgePair
-    {
+    struct MkOutEdgePair {
       expr::Expr src; 
       MkOutEdgePair () : src (NULL) {}
       MkOutEdgePair (expr::Expr u) : src (u) 
@@ -34,8 +33,7 @@ namespace seahorn
       }
     };
 
-    struct MkInEdgePair
-    {
+    struct MkInEdgePair {
       expr::Expr dst;
     
       MkInEdgePair () : dst(NULL) {}    
@@ -47,8 +45,7 @@ namespace seahorn
         assert (expr::op::bind::isFdecl(src));
         return std::make_pair (src, dst); 
       }
-    };  
-    
+    };
   }
 }
 

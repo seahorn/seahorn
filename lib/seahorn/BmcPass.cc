@@ -17,6 +17,9 @@
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "seahorn/Analysis/CanFail.hh"
 #include "seahorn/Analysis/ControlDependenceAnalysis.hh"
 #include "seahorn/Analysis/GateAnalysis.hh"
@@ -62,17 +65,25 @@ static llvm::cl::opt<bool>
               llvm::cl::desc("Use new CexExeGenerator for bmc"),
               llvm::cl::init(false), llvm::cl::Hidden);
 
-enum class BmcSolverKind { Z3, SMT_Z3, SMT_YICES2 };
+enum class BmcSolverKind { Z3, SMT_Z3, SMT_YICES2, SMT_BITWUZLA };
 
 static llvm::cl::opt<BmcSolverKind> BmcSolver(
     "horn-bmc-solver",
     llvm::cl::desc("SMT Solver to use for Solver BMC engine"),
-    llvm::cl::values(clEnumValN(BmcSolverKind::Z3, "z3", "Use Z3 directly"),
-                     clEnumValN(BmcSolverKind::SMT_Z3, "smt-z3",
-                                "Use Z3 interface"),
-                     clEnumValN(BmcSolverKind::SMT_YICES2, "smt-y2",
-                                "Use Yices2 interface")),
+    llvm::cl::values(
+        clEnumValN(BmcSolverKind::Z3, "z3", "Use Z3 directly"),
+        clEnumValN(BmcSolverKind::SMT_Z3, "smt-z3", "Use Z3 interface"),
+        clEnumValN(BmcSolverKind::SMT_YICES2, "smt-y2", "Use Yices2 interface"),
+        clEnumValN(BmcSolverKind::SMT_BITWUZLA, "smt-bw",
+                   "Use Bitwuzla interface")),
     llvm::cl::init(BmcSolverKind::Z3), llvm::cl::Hidden);
+
+static llvm::cl::opt<unsigned> BmcSolverTimeout(
+    "horn-bmc-solver-timeout",
+    llvm::cl::desc("Time limit (sec) for each check of the Solver BMC engine "
+                   "(--horn-bmc-solver=smt-*); a check that runs out answers "
+                   "unknown. 0: no limit"),
+    llvm::cl::init(0u), llvm::cl::Hidden);
 
 namespace {
 using namespace llvm;
@@ -253,6 +264,9 @@ public:
         computeCoi(F, *sem);
       }
       if (BmcSolver == BmcSolverKind::Z3) {
+        if (BmcSolverTimeout > 0)
+          WARN << "--horn-bmc-solver-timeout is ignored by the direct z3 "
+                  "engine; it applies to --horn-bmc-solver=smt-*";
 
         EZ3 zctx(efac);
         // XXX: uses OperationalSemantics but trace generation still depends on
@@ -276,6 +290,9 @@ public:
         case BmcSolverKind::SMT_YICES2:
           solver_kind = SolverKind::YICES2;
           break;
+        case BmcSolverKind::SMT_BITWUZLA:
+          solver_kind = SolverKind::BITWUZLA;
+          break;
         default:
           LOG("bmc", errs()
                          << "Unkown solver kind; use either Z3 or Yices2 \n";);
@@ -283,6 +300,13 @@ public:
           return false;
         }
         SolverBmcEngine bmc(*sem, solver_kind);
+        if (BmcSolverTimeout > 0) {
+          uint64_t ms = static_cast<uint64_t>(BmcSolverTimeout) * 1000;
+          if (!bmc.setTimeout(static_cast<unsigned>(std::min<uint64_t>(
+                  ms, std::numeric_limits<unsigned>::max()))))
+            WARN << "this solver cannot limit its checks, so "
+                    "--horn-bmc-solver-timeout is ignored";
+        }
 
         bmc.addCutPoint(src);
         bmc.addCutPoint(*dst);
@@ -291,6 +315,9 @@ public:
         runSolverBmcEngine(bmc, F);
       }
     } else if (m_engine == BmcEngineKind::path_bmc) {
+      if (BmcSolverTimeout > 0)
+        WARN << "--horn-bmc-solver-timeout applies to mono BMC; path BMC "
+                "uses --horn-bmc-path-timeout";
 
       auto const &dl = F.getParent()->getDataLayout();
       std::unique_ptr<OperationalSemantics> sem =

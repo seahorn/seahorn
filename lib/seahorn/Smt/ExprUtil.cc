@@ -437,7 +437,6 @@ struct NNF {
     return VisitAction::skipKids();
   }
 };
-
 }
 /**
  * Converts to NNF. Assumes the only Boolean operators of exp

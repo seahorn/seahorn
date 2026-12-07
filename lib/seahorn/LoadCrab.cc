@@ -453,7 +453,7 @@ public:
     // -- descent kids
     return VisitAction::doKids();
   }
-};// end LinConToExprSem
+}; // end LinConToExprSem
 } // end namespace clam
 
 namespace seahorn {

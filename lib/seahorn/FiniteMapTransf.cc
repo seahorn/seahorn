@@ -252,7 +252,6 @@ static Expr evalCondDsa(Expr cond) {
 // dsa-based ite simplifier
 class IteTopDownVisitor {
 
-
 public:
   IteTopDownVisitor() = default; 
 
